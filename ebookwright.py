@@ -32,6 +32,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -86,6 +87,7 @@ class PreparedPage:
     source_path: str
     side: str  # "single", "left", "right", "cover", "back_cover", "illustration"
     image_path: str
+    sliver_trimmed: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +579,61 @@ def find_spine_x(im: Image.Image, require_valley: bool = False) -> Optional[int]
     return None
 
 
+def trim_adjacent_page_sliver(im: Image.Image) -> Tuple[Image.Image, Optional[str]]:
+    """
+    Detect and crop off a narrow peeking sliver of the neighboring book page on
+    the far left (10%-34%) or far right (66%-92%) of a single-page photograph
+    using vertical text-stroke density. Leaves clean single pages untouched.
+    Returns (possibly_cropped_image, trim_note_or_None).
+    """
+    g = im.convert("L")
+    w_orig, h_orig = g.size
+    g.thumbnail((900, 900))
+    w, h = g.size
+    px = g.load()
+    y0, y1 = int(h * 0.15), int(h * 0.85)
+    step = 2
+    n_rows = max(1, (y1 - y0 - 3) // step)
+
+    stroke = [
+        sum(1 for y in range(y0 + 3, y1, step) if abs(px[x, y] - px[x, y - 3]) > 25) / n_rows
+        for x in range(w)
+    ]
+    win = max(4, int(w * 0.015))
+    sm = [
+        sum(stroke[max(0, x - win) : min(w, x + win + 1)]) / (min(w, x + win + 1) - max(0, x - win))
+        for x in range(w)
+    ]
+
+    left_cut, right_cut = 0, w_orig
+    notes: List[str] = []
+
+    # Check left sliver zone (10%..34%)
+    l_lo, l_hi = int(w * 0.10), int(w * 0.34)
+    lx = min(range(l_lo, l_hi), key=lambda x: sm[x])
+    l_sliver_end = max(int(w * 0.02) + 1, lx - win)
+    l_sliver = sum(sm[int(w * 0.02) : l_sliver_end]) / max(1, l_sliver_end - int(w * 0.02))
+    l_main = sum(sm[lx + win : int(w * 0.85)]) / max(1, int(w * 0.85) - (lx + win))
+    if l_sliver > 0.09 and l_main > 0.15 and sm[lx] < min(l_sliver, l_main) * 0.65:
+        left_cut = int(lx * (w_orig / w))
+        notes.append(f"L@{lx/w*100:.0f}%")
+
+    # Check right sliver zone (66%..92%)
+    r_lo, r_hi = int(w * 0.66), int(w * 0.92)
+    rx = min(range(r_lo, r_hi), key=lambda x: sm[x])
+    r_main_end = max(int(w * 0.20) + 1, rx - win)
+    r_main = sum(sm[int(w * 0.20) : r_main_end]) / max(1, r_main_end - int(w * 0.20))
+    r_sliver = sum(sm[rx + win : int(w * 0.98)]) / max(1, int(w * 0.98) - (rx + win))
+    if r_sliver > 0.09 and r_main > 0.15 and sm[rx] < min(r_sliver, r_main) * 0.65:
+        right_cut = int(rx * (w_orig / w))
+        notes.append(f"R@{rx/w*100:.0f}%")
+
+    if left_cut > 0 or right_cut < w_orig:
+        if (right_cut - left_cut) > w_orig * 0.50:
+            return im.crop((left_cut, 0, right_cut, h_orig)), ",".join(notes)
+    return im, None
+
+
 def prepare_images(
     input_dir: Path,
     work_dir: Path,
@@ -710,11 +767,15 @@ def prepare_images(
                 flush=True,
             )
         else:
+            im, trim_note = trim_adjacent_page_sliver(im)
             im.thumbnail((max_image_size, max_image_size), Image.Resampling.LANCZOS)
             out_p = prep_dir / f"{idx:04d}_S.jpg"
             im.save(out_p, "JPEG", quality=92)
-            prepared.append(PreparedPage(f"{idx:04d}_S", src.name, str(src), "single", str(out_p)))
-            print(f"[{idx}/{total}] {src.name} -> single page", flush=True)
+            prepared.append(
+                PreparedPage(f"{idx:04d}_S", src.name, str(src), "single", str(out_p), sliver_trimmed=trim_note)
+            )
+            suffix = f" (trimmed sliver {trim_note})" if trim_note else ""
+            print(f"[{idx}/{total}] {src.name} -> single page{suffix}", flush=True)
 
     return front_cover_paths, prepared, class_cache
 
@@ -916,7 +977,17 @@ def validate_cleaned_page(raw_text: str, cleaned_text: str, book_title: str = ""
     if len(raw_paras) >= 4 and len(clean_paras) < max(2, int(len(raw_paras) * 0.55)):
         return fallback
 
-    # Guard 3: source-grounding fidelity check (allows legitimately removing margin slivers
+    # Guard 3: punctuation-preservation check (catches LLMs stripping periods or quotes)
+    raw_periods = fallback.count(".")
+    clean_periods = scrubbed.count(".")
+    if raw_periods >= 6 and clean_periods < raw_periods * 0.75:
+        return fallback
+    raw_quotes = fallback.count('"') + fallback.count("“") + fallback.count("”")
+    clean_quotes = scrubbed.count('"') + scrubbed.count("“") + scrubbed.count("”")
+    if raw_quotes >= 4 and clean_quotes < raw_quotes * 0.75:
+        return fallback
+
+    # Guard 4: source-grounding fidelity check (allows legitimately removing margin slivers
     # while rejecting paraphrasing or hallucinated text)
     raw_words = _word_set(raw_text)
     clean_words = re.findall(r"[a-z0-9']+", scrubbed.lower())
@@ -1238,20 +1309,73 @@ def recover_missing_chapters(
     return pages
 
 
-def heuristic_cleanup(raw_text: str, book_title: str = "") -> str:
-    """Fast deterministic cleanup used when --no-cleanup is passed (or as fallback)."""
+HYPHEN_DECISION_SCHEMA: Dict = {
+    "type": "object",
+    "properties": {
+        "decisions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string"},
+                    "action": {"type": "string", "enum": ["join", "keep"]},
+                },
+                "required": ["token", "action"],
+            },
+        }
+    },
+    "required": ["decisions"],
+}
+
+
+def heuristic_cleanup(
+    raw_text: str,
+    book_title: str = "",
+    chapter_titles: Optional[Set[str]] = None,
+) -> str:
+    """
+    Deterministic page cleanup: strips running headers (book title, known chapter
+    titles from TOC, numbered all-caps headers), standalone page numbers, and
+    rejoins explicit end-of-line hyphens (-\\n) while preserving 100% of prose
+    punctuation and chapter subtitles right below 'CHAPTER N'.
+    """
     lines = raw_text.splitlines()
     title_upper = book_title.upper().strip()
+    ch_title_set = {t.upper().strip() for t in (chapter_titles or set()) if t.strip()}
     out_lines: List[str] = []
+    prev_was_chapter_head = False
+
     for i, ln in enumerate(lines):
         st = ln.strip()
+        if not st:
+            out_lines.append(ln)
+            continue
+
+        # Preserve chapter heading and the subtitle line immediately underneath it
+        m_ch = CHAPTER_HEAD_RE.match(st)
+        if m_ch and len(st) < 90 and not st.startswith(('"', "“", "'", "‘")):
+            out_lines.append(ln)
+            prev_was_chapter_head = not bool(m_ch.group(2).strip())
+            continue
+        if prev_was_chapter_head:
+            out_lines.append(ln)
+            prev_was_chapter_head = False
+            continue
+
+        # Strip standalone page numbers at very top/bottom
         if (i < 2 or i >= len(lines) - 2) and re.match(r"^\d{1,4}$", st):
             continue
+        # Strip running header containing book title (+ optional page number)
         if title_upper and re.match(
             rf"^(?:\d{{1,4}}\s+)?{re.escape(title_upper)}(?:\s+\d{{1,4}})?$", st, re.I
         ):
-            if i < 2 or re.search(r"\d", st):
+            if i < 3 or re.search(r"\d", st) or st.isupper():
                 continue
+        # Strip all-caps running chapter header matching parsed TOC/chapter titles (even without page num)
+        st_no_num = re.sub(r"^\d{1,4}\s+|\s+\d{1,4}$", "", st).strip()
+        if st.isupper() and st_no_num in ch_title_set:
+            continue
+        # Strip any numbered all-caps running header (e.g. "AND HIS MOTLEY CREW 17" or "16 RINGWORLD")
         if re.match(r"^[A-Z][A-Z\s'\-]{3,}\s+\d{1,4}$", st):
             continue
         if re.match(r"^\d{1,4}\s+[A-Z][A-Z\s'\-]{3,}$", st):
@@ -1259,8 +1383,231 @@ def heuristic_cleanup(raw_text: str, book_title: str = "") -> str:
         out_lines.append(ln)
 
     text = "\n".join(out_lines).strip()
+    # Rejoin explicit end-of-line hyphens (word-\nword -> wordword)
     text = re.sub(r"([A-Za-z])-\s*\n\s*([a-z])", r"\1\2", text)
     return text
+
+
+def _is_neighbor_sliver_block(block: str, neighbor_text: str) -> bool:
+    """Return True if a trailing/leading block is a truncated adjacent-page margin sliver."""
+    st = block.strip()
+    if not st or not neighbor_text.strip():
+        return False
+    if CHAPTER_HEAD_RE.match(st) or PROLOGUE_RE.match(st):
+        return False
+
+    b_words = re.findall(r"[a-z]{2,}", st.lower())
+    if len(b_words) < 3:
+        return False
+    n_words = set(re.findall(r"[a-z]{2,}", neighbor_text.lower()))
+    if not n_words:
+        return False
+
+    n_toks = re.sub(r"[^a-z\s]", " ", neighbor_text.lower()).split()
+    n_bigrams = {(n_toks[i], n_toks[i + 1]) for i in range(len(n_toks) - 1)}
+
+    prefix_or_exact = 0
+    truncated_hits = 0
+    for w in b_words:
+        if w in n_words:
+            prefix_or_exact += 1
+        elif len(w) >= 3 and any(
+            (nw.startswith(w) or (len(w) >= 4 and nw.endswith(w))) and len(nw) > len(w)
+            for nw in n_words
+        ):
+            prefix_or_exact += 1
+            truncated_hits += 1
+    word_match = prefix_or_exact / len(b_words)
+
+    b_toks = re.sub(r"[^a-z\s]", " ", st.lower()).split()
+    stop_bi = {
+        ("of", "the"), ("in", "the"), ("to", "the"), ("on", "the"), ("at", "the"),
+        ("and", "the"), ("for", "the"), ("he", "was"), ("it", "was"), ("in", "a"),
+    }
+    sig_bi = [(b_toks[i], b_toks[i + 1]) for i in range(len(b_toks) - 1) if (b_toks[i], b_toks[i + 1]) not in stop_bi]
+    bi_match = sum(1 for bg in sig_bi if bg in n_bigrams) / max(1, len(sig_bi))
+
+    # High bigram + word/prefix match, OR multiple truncated word fragments matching neighbor
+    return (bi_match >= 0.25 and word_match >= 0.72) or (truncated_hits >= 2 and word_match >= 0.72)
+
+
+def strip_cross_page_slivers(pages: List[Dict]) -> List[Dict]:
+    """
+    Backup text-level safety net: strip trailing fragments on page N that are truncated
+    margin slivers of page N+1, and leading fragments that are slivers of page N-1.
+    """
+    text_indices = [
+        i for i, p in enumerate(pages)
+        if p["side"] not in ("cover", "back_cover", "illustration") and p.get("clean_text", "").strip()
+    ]
+    orig_texts = {i: pages[i]["clean_text"] for i in text_indices}
+    stripped_total = 0
+
+    for pos, idx in enumerate(text_indices):
+        blocks = [b.strip() for b in re.split(r"\n\s*\n", orig_texts[idx].strip()) if b.strip()]
+        if len(blocks) <= 1:
+            continue
+        changed = False
+
+        # Check trailing blocks against next page
+        if pos + 1 < len(text_indices):
+            nxt_txt = orig_texts[text_indices[pos + 1]]
+            while len(blocks) > 1 and _is_neighbor_sliver_block(blocks[-1], nxt_txt):
+                blocks.pop()
+                stripped_total += 1
+                changed = True
+
+        # Check leading blocks against previous page
+        if pos - 1 >= 0:
+            prev_txt = orig_texts[text_indices[pos - 1]]
+            while len(blocks) > 1 and _is_neighbor_sliver_block(blocks[0], prev_txt):
+                blocks.pop(0)
+                stripped_total += 1
+                changed = True
+
+        if changed:
+            pages[idx]["clean_text"] = "\n\n".join(blocks)
+
+    if stripped_total:
+        print(f"  Stripped {stripped_total} cross-page margin sliver block(s).", flush=True)
+    return pages
+
+
+def _query_llama_hyphens(
+    ollama_url: str,
+    cleanup_model: str,
+    batch: List[Tuple[str, str]],
+    diacritics: bool,
+) -> Dict[str, str]:
+    """Ask llama3.1 conservatively whether each single-occurrence hyphenated word should join or keep."""
+    system_prompt = (
+        "You are an expert book copyeditor resolving OCR line-wrap hyphens.\n"
+        "For each hyphenated token and its brief context, choose:\n"
+        '- "join": ONLY when the hyphen is clearly an accidental mid-word line-wrap break '
+        '(e.g., "extermi-nation" -> join, "uncon-sciously" -> join, "Gum-midgy" -> join, "hyperspa-ce" -> join).\n'
+        '- "keep": when it is a legitimate compound word, compound modifier, number, or hyphenated proper name '
+        '(e.g., "twenty-four", "pale-yellow", "orchid-thing", "space-black", "Speaker-To-Animals", "Khazad-dûm").\n'
+        'Be CONSERVATIVE: when in doubt (e.g., valid compounds like "bug-proof" or "well-known"), choose "keep".\n'
+        "Respond strictly matching the JSON schema."
+    )
+    if diacritics:
+        system_prompt += "\nBe extra careful with fantasy/foreign proper names containing diacritics—keep legitimate name hyphens."
+
+    lines = [f'{i + 1}. token="{tok}" | context="{ctx}"' for i, (tok, ctx) in enumerate(batch)]
+    resp = ollama_chat(
+        ollama_url,
+        cleanup_model,
+        prompt="\n".join(lines),
+        system_prompt=system_prompt,
+        response_format=HYPHEN_DECISION_SCHEMA,
+        num_ctx=4096,
+        num_predict=2048,
+    )
+    out: Dict[str, str] = {}
+    try:
+        parsed = json.loads(resp)
+        for item in parsed.get("decisions", []):
+            tok = str(item.get("token", "")).strip()
+            act = str(item.get("action", "")).strip().lower()
+            if tok and act in ("join", "keep"):
+                out[tok] = act
+    except Exception:
+        pass
+    return out
+
+
+def surgical_hyphen_cleanup(
+    pages: List[Dict],
+    ollama_url: Optional[str],
+    cleanup_model: str,
+    work_dir: Path,
+    diacritics: bool,
+    use_llm: bool = True,
+) -> Tuple[List[Dict], Dict[str, int]]:
+    """
+    Nearly infallible hyphen cleanup combining book-wide corpus consistency with
+    conservative surgical llama3.1 decisions:
+      1. Book-corpus auto-join: if `tok.replace('-', '')` already appears unhyphenated
+         elsewhere in the book (and is at least as frequent as the hyphenated form), join it.
+      2. Book-corpus auto-keep: if `tok` appears hyphenated 2+ times across the book,
+         it is almost certainly a real compound/proper noun -> keep it.
+      3. Remaining single-occurrence ambiguous tokens -> conservative batched llama3.1
+         JSON classification (join vs. keep).
+      4. Hard invariant: replacements ONLY remove the hyphen from matched tokens,
+         making dropped periods, dropped quotes, word hallucinations, and LLM chatter
+         mathematically impossible.
+    """
+    text_pages = [
+        p for p in pages
+        if p["side"] not in ("cover", "back_cover", "illustration") and p.get("clean_text", "").strip()
+    ]
+    unhyphenated_counts: Counter = Counter()
+    hyphenated_counts: Counter = Counter()
+    hyphenated_lower_counts: Counter = Counter()
+    token_contexts: Dict[str, str] = {}
+
+    hy_rx = re.compile(r"\b([A-Za-z]+-[a-z]+)\b")
+    word_rx = re.compile(r"\b([A-Za-z]{4,})\b")
+
+    for p in text_pages:
+        txt = p["clean_text"]
+        for w in word_rx.findall(txt):
+            unhyphenated_counts[w.lower()] += 1
+        for m in hy_rx.finditer(txt):
+            tok = m.group(1)
+            hyphenated_counts[tok] += 1
+            hyphenated_lower_counts[tok.lower()] += 1
+            if tok not in token_contexts:
+                s = max(0, m.start() - 35)
+                e = min(len(txt), m.end() + 35)
+                token_contexts[tok] = re.sub(r"\s+", " ", txt[s:e]).strip()
+
+    joins: Dict[str, str] = {}
+    ambiguous: List[Tuple[str, str]] = []
+    stats = {"corpus_joined": 0, "corpus_kept": 0, "llm_joined": 0, "llm_kept": 0}
+
+    for tok, hy_cnt in sorted(hyphenated_counts.items()):
+        joined = tok.replace("-", "")
+        unhy_cnt = unhyphenated_counts.get(joined.lower(), 0)
+        total_hy_cnt = hyphenated_lower_counts[tok.lower()]
+        # Rule 1: Author uses the unhyphenated word elsewhere in the book
+        if unhy_cnt > 0 and (total_hy_cnt == 1 or unhy_cnt >= total_hy_cnt * 2):
+            joins[tok] = joined
+            stats["corpus_joined"] += 1
+        # Rule 2: Hyphenated form repeats across the book (case-insensitively) -> genuine compound/name
+        elif total_hy_cnt >= 2:
+            stats["corpus_kept"] += 1
+        # Rule 3: Single-occurrence ambiguous word -> ask llama3.1 conservatively
+        else:
+            ambiguous.append((tok, token_contexts[tok]))
+
+    if use_llm and ollama_url and ambiguous:
+        hy_cache_file = work_dir / f"hyphen_cache_{cleanup_model.replace(':', '_')}.json"
+        hy_cache: Dict[str, str] = json.loads(hy_cache_file.read_text()) if hy_cache_file.exists() else {}
+
+        to_query = [(t, c) for t, c in ambiguous if t not in hy_cache]
+        batch_size = 25
+        for i in range(0, len(to_query), batch_size):
+            batch = to_query[i : i + batch_size]
+            decisions = _query_llama_hyphens(ollama_url, cleanup_model, batch, diacritics)
+            for tok, _ in batch:
+                hy_cache[tok] = decisions.get(tok, "keep")
+            hy_cache_file.write_text(json.dumps(hy_cache, indent=2))
+
+        for tok, _ in ambiguous:
+            if hy_cache.get(tok) == "join":
+                joins[tok] = tok.replace("-", "")
+                stats["llm_joined"] += 1
+            else:
+                stats["llm_kept"] += 1
+
+    # Apply ONLY verified hyphen-removal replacements (strict invariant)
+    if joins:
+        pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(joins.keys(), key=len, reverse=True)) + r")\b")
+        for p in text_pages:
+            p["clean_text"] = pat.sub(lambda m: joins[m.group(1)], p["clean_text"])
+
+    return pages, stats
 
 
 def infer_metadata(
@@ -1470,7 +1817,32 @@ def split_into_chapters(
         if not text:
             continue
 
-        raw_blocks = [re.sub(r"\s*\n\s*", " ", b).strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+        # Split into paragraph blocks; also preserve single-newline dialogue paragraphs
+        # (e.g., when glm-ocr emits consecutive dialogue turns separated by \n instead of \n\n)
+        raw_blocks: List[str] = []
+        for chunk in re.split(r"\n\s*\n", text):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            sub_lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+            if len(sub_lines) >= 2 and any(
+                re.search(r'[.!?]["”\']?$', sub_lines[k]) and re.match(r'^["“]', sub_lines[k + 1])
+                for k in range(len(sub_lines) - 1)
+            ):
+                cur_para = sub_lines[0]
+                for nxt_ln in sub_lines[1:]:
+                    if re.search(r'[.!?]["”\']?$', cur_para) and (
+                        re.match(r'^["“]', nxt_ln)
+                        or re.search(r'["”]$', cur_para)
+                        or len(cur_para) > 75
+                    ):
+                        raw_blocks.append(cur_para)
+                        cur_para = nxt_ln
+                    else:
+                        cur_para = cur_para + " " + nxt_ln
+                raw_blocks.append(cur_para)
+            else:
+                raw_blocks.append(re.sub(r"\s*\n\s*", " ", chunk).strip())
         if not raw_blocks:
             continue
 
@@ -1957,7 +2329,12 @@ def main() -> None:
             continue
 
         cached = cache.get(page.page_id)
-        if cached and cached.get("source_file") == page.source_file and cached.get("raw_text"):
+        if (
+            cached
+            and cached.get("source_file") == page.source_file
+            and cached.get("sliver_trimmed") == page.sliver_trimmed
+            and cached.get("raw_text")
+        ):
             rec["raw_text"] = cached["raw_text"]
             print(f"  [{idx}/{len(prepared)}] {page.page_id} ({page.source_file}) -> cached", flush=True)
         else:
@@ -1965,7 +2342,11 @@ def main() -> None:
             raw_text = ocr_page(args.ollama_url, args.ocr_model, page.image_path, args.diacritics)
             dt = time.time() - t0
             rec["raw_text"] = raw_text
-            cache[page.page_id] = {"source_file": page.source_file, "raw_text": raw_text}
+            cache[page.page_id] = {
+                "source_file": page.source_file,
+                "sliver_trimmed": page.sliver_trimmed,
+                "raw_text": raw_text,
+            }
             cache_file.write_text(json.dumps(cache, indent=2))
             print(
                 f"  [{idx}/{len(prepared)}] {page.page_id} ({page.source_file}) -> {len(raw_text)} chars in {dt:.1f}s",
@@ -2016,36 +2397,51 @@ def main() -> None:
     print(f"  Title:  {title}\n  Author: {author}", flush=True)
 
     print(
-        f"\n=== Step 4/5: {'Cleaning pages with ' + args.cleanup_model if args.cleanup else 'Running heuristic cleanup'} ===",
+        f"\n=== Step 4/5: Deterministic TOC-aware cleanup, sliver filtering & "
+        f"{'surgical ' + args.cleanup_model + ' hyphen cleanup' if args.cleanup else 'corpus hyphen cleanup'} ===",
         flush=True,
     )
-    clean_cache_file = (
-        work_dir / f"clean_cache_{args.ocr_model.replace(':', '_')}_{args.cleanup_model.replace(':', '_')}.json"
-    )
-    clean_cache: Dict[str, str] = json.loads(clean_cache_file.read_text()) if clean_cache_file.exists() else {}
+    toc_map = parse_printed_toc(deduped)
+    known_chapter_titles = {t for t, _ in toc_map.values() if t}
+    # Also gather chapter subtitles directly from OCR'd CHAPTER headings
+    for rec in deduped:
+        if rec["side"] in ("cover", "back_cover", "illustration"):
+            continue
+        rblks = [b.strip() for b in re.split(r"\n\s*\n", rec.get("raw_text", "").strip()) if b.strip()]
+        for bi, blk in enumerate(rblks):
+            mc = CHAPTER_HEAD_RE.match(blk)
+            if mc and len(blk) < 90:
+                sub = mc.group(2).strip()
+                if not sub and bi + 1 < len(rblks) and len(rblks[bi + 1]) < 80 and not rblks[bi + 1].endswith("."):
+                    sub = rblks[bi + 1].strip()
+                if sub:
+                    known_chapter_titles.add(sub)
 
-    for idx, rec in enumerate(deduped, 1):
+    for rec in deduped:
         if rec["side"] in ("cover", "back_cover", "illustration"):
             rec["clean_text"] = rec.get("raw_text", "")
             continue
-        if args.cleanup:
-            if rec["page_id"] in clean_cache:
-                rec["clean_text"] = validate_cleaned_page(rec.get("raw_text", ""), clean_cache[rec["page_id"]], title)
-            else:
-                t0 = time.time()
-                rec["clean_text"] = cleanup_with_llama(
-                    args.ollama_url, args.cleanup_model, rec["raw_text"], title, args.diacritics
-                )
-                clean_cache[rec["page_id"]] = rec["clean_text"]
-                clean_cache_file.write_text(json.dumps(clean_cache, indent=2))
-                print(f"  [{idx}/{len(deduped)}] cleaned {rec['page_id']} in {time.time()-t0:.1f}s", flush=True)
-        else:
-            rec["clean_text"] = preserve_chapter_subtitles(
-                rec.get("raw_text", ""), heuristic_cleanup(rec["raw_text"], title)
-            )
+        rec["clean_text"] = preserve_chapter_subtitles(
+            rec.get("raw_text", ""),
+            heuristic_cleanup(rec.get("raw_text", ""), title, chapter_titles=known_chapter_titles),
+        )
+
+    deduped = strip_cross_page_slivers(deduped)
+    deduped, hy_stats = surgical_hyphen_cleanup(
+        pages=deduped,
+        ollama_url=args.ollama_url,
+        cleanup_model=args.cleanup_model,
+        work_dir=work_dir,
+        diacritics=args.diacritics,
+        use_llm=args.cleanup,
+    )
+    print(
+        f"  Hyphen cleanup: corpus_joined={hy_stats['corpus_joined']}, corpus_kept={hy_stats['corpus_kept']}, "
+        f"llm_joined={hy_stats['llm_joined']}, llm_kept={hy_stats['llm_kept']}",
+        flush=True,
+    )
 
     print("\n=== Step 5/5: Recovering any missed chapter headers, building & validating EPUB ===", flush=True)
-    toc_map = parse_printed_toc(deduped)
     deduped = strip_trailing_publisher_ads(deduped)
     deduped = recover_missing_chapters(
         pages=deduped,
