@@ -1,51 +1,156 @@
-# eBookwright (`ebookwright.py`)
+# eBookwright
 
-Convert photos of physical book pages into a clean, validated **EPUB 3** (with EPUB 2 NCX compatibility) using 100% local Ollama vision and language models—no cloud APIs or per-page fees required.
+**eBookwright** (`ebookwright.py`) turns photos of a physical book into a clean, well-formatted, standards-compliant **EPUB 3** (with EPUB 2 NCX compatibility) running **100% locally** on your own computer via [Ollama](https://ollama.com/), Pillow, NumPy, and OpenCV.
 
-## Features
-
-- **Local Vision OCR:** Choose between `glm-ocr` (blazingly fast, ~3–6s/page on a mid-range GPU) and `qwen3-vl:8b` (larger multimodal model with italic/layout awareness).
-- **Automatic Orientation & Spine Splitting:** Detects sideways text photos automatically, finds the dark book-spine crease on two-page spreads, and slices them cleanly into left and right single pages before OCR.
-- **Duplicate / Retake Handling:** Automatically detects cut-off retakes or accidental duplicate photos and keeps the fuller transcription.
-- **Automatic Metadata Detection:** If `--title` and/or `--author` are omitted, infers them from the photographed cover, title page, and copyright page.
-- **Optional `llama3.1` Cleanup Pass:** Rejoins line-break hyphenation (`Gum-midgy` → `Gummidgy`), removes stray margin slivers from adjacent pages, and strips running page headers/numbers without altering the author's prose.
-- **Resumable Processing:** Intermediate crops and per-page OCR/cleanup outputs are cached in `.ebookwright_cache/` so long 300+ page scans can be interrupted and resumed without re-running completed pages.
-- **Full-Page Maps & Illustrations:** Any image whose filename contains `_map`, `_fig`, `_illus`, or `_plate` is embedded directly as a full-page graphic at its exact reading-order position instead of being OCR'd.
+No cloud API keys, no per-page fees, and your book photos never leave your machine.
 
 ---
 
-## Prerequisites
+## Quick Start (Step-by-Step Setup)
 
-1. **Python 3.9+**, **Pillow**, and (for multi-cover perspective alignment & glare-removal fusion) **NumPy** + **OpenCV**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *(If `opencv-python-headless` isn't installed, `ebookwright.py` still works and falls back to Pillow border cropping.)*
-2. **Ollama** installed and running (`ollama serve`, usually running as a background service on `http://localhost:11434`).
-3. **Pull the models you plan to use:**
-   ```bash
-   ollama pull glm-ocr        # Fast dedicated OCR model (~1.8 GB)
-   ollama pull llama3.1       # Recommended for --cleanup and auto title/author (~4.9 GB)
-   ollama pull qwen3-vl:8b    # Optional: larger VLM with italic & complex layout support (~6.2 GB)
-   ```
+If you just want to digitize a book right away, follow these five steps.
+
+### 1. Install Ollama and Download the Local AI Models
+Install [Ollama](https://ollama.com/download) for your OS and make sure the Ollama background service is running (`ollama serve` if it isn't started automatically).
+
+Then pull the models eBookwright uses:
+
+```bash
+ollama pull glm-ocr        # Fast dedicated vision-OCR model (~1.8 GB) — reads page text
+ollama pull llama3.1       # Local text model (~4.9 GB) — cleans OCR artifacts & detects title/author
+ollama pull qwen3-vl:8b    # Vision model (~6.2 GB) — detects front/back covers (and optional italic OCR)
+```
+
+> **Tip:** If you are short on disk space or VRAM, `qwen3-vl:8b` is optional—eBookwright will automatically fall back to an offline cover-detection heuristic if `qwen3-vl:8b` is not installed.
+
+### 2. Clone the Repository & Install Python Dependencies
+Requires **Python 3.9+**:
+
+```bash
+git clone https://github.com/dpapajohn/eBookwright.git
+cd eBookwright
+pip install -r requirements.txt
+```
+
+*(What this installs: `pillow` for core image handling, plus `numpy` and `opencv-python-headless` for perspective cover cropping and multi-cover glare fusion. If OpenCV is omitted, eBookwright still runs and falls back to Pillow border cropping.)*
+
+### 3. Photograph Your Book
+Drop all your photos into one folder (for example, `./book_photos/`).
+
+- **Sorting:** eBookwright sorts images alphabetically by filename, so phone camera timestamps (`PXL_...`, `IMG_...`) work out of the box.
+- **Single pages or two-page spreads:** You can shoot one page per photo, two pages per photo, or mix both in the same folder—eBookwright automatically rotates sideways shots and splits two-page spreads down the spine.
+- **Retakes & duplicates:** If a photo came out cut off or blurry, just snap it again right after; eBookwright detects duplicates and keeps the fuller transcription.
+- **Covers:** Feel free to take multiple photos of the front cover (even at both the beginning and end of the session) and a photo of the back cover. eBookwright will merge the front covers for higher quality and exclude the back cover from the story text.
+
+### 4. Run eBookwright
+Run a quick sanity check on the first 10 photos first, or run the full folder:
+
+```bash
+# Quick 10-photo test run
+python3 ebookwright.py ./book_photos --max-pages 10 -o sample.epub
+
+# Full book run (auto-detects title, author, covers, spreads, and chapters)
+python3 ebookwright.py ./book_photos
+```
+
+Your finished `.epub` file will be saved in the current directory (or wherever `-o` points), ready to open in Calibre, Apple Books, Kobo, Kindle, or KOReader.
+
+### 5. Interrupting & Resuming Long Scans
+A 350-page novel takes roughly **45–75 minutes** on a mid-range GPU (e.g., 12 GB VRAM). Every page's OCR result, cover classification, and cleanup output is saved incrementally in `<input_dir>/.ebookwright_cache/`. If you press `Ctrl+C` or reboot, re-running the exact same command picks up right where it left off without re-processing completed pages.
 
 ---
 
-## Usage
+## How eBookwright Works Under the Hood
+
+eBookwright processes a folder of raw handheld camera photos through a **five-stage pipeline** designed specifically for real-world paperback and hardcover scanning edge cases:
+
+```
+Raw Photos ──▶ [1. Prep & Split] ──▶ [2. Local OCR] ──▶ [3. Covers, Dedup & Meta] ──▶ [4. LLM Cleanup] ──▶ [5. Recovery & EPUB 3]
+                  • EXIF fix           • glm-ocr          • Low-text cover check         • llama3.1           • Printed TOC parse
+                  • Bookend covers     • or qwen3-vl:8b   • OpenCV SIFT cover fusion     • Rejoin hyphens     • Trailing ad filter
+                  • Auto-rotate        • Page cache       • Retake deduplication         • Strip slivers      • Missing-chapter top-crop
+                  • Spine gutter cut                      • Title/Author inference       • Keep subtitles     • Stitch & validate EPUB
+```
+
+### Stage 1: Image Preparation, Cover Triage, Orientation & Spine Splitting
+
+1. **EXIF Normalization:** Applies camera EXIF rotation tags via Pillow so pixels match how the photo actually looks.
+2. **Full-Page Illustration Pass-Through:** Any filename containing `_map`, `_fig`, `_illus`, or `_plate` (e.g., `045_middle_earth_map.jpg`) bypasses OCR completely and is queued as an embedded full-page `<figure>` at its exact reading-order spot.
+3. **4-Class Bookend Cover Classification (`qwen3-vl:8b`):**
+   - Naive color/brightness heuristics break on minimalist white or cream covers, while a binary "cover vs. not cover" prompt often misclassifies interior title pages as covers.
+   - eBookwright sends fast **384px thumbnails** of the first 3 and last 3 photos to `qwen3-vl:8b` with a **4-class JSON prompt**:
+     - `front_cover` — queued for cover generation (and never split as a spread or dumped into chapter prose).
+     - `back_cover` — excluded from chapter prose so marketing blurbs and ISBN barcodes don't get appended to the final chapter.
+     - `title_page` — kept as front matter for metadata extraction.
+     - `text_page` — normal interior page.
+   - Results are cached in `page_class_cache_*.json`. If `qwen3-vl:8b` is unavailable, eBookwright falls back to an HSV color/brightness heuristic.
+4. **Automatic Sideways Orientation Detection (`--rotate auto`):**
+   - Phone cameras held flat over a desk often save photos rotated 90° sideways.
+   - Rather than running expensive OCR twice, eBookwright uses **directional-squash line periodicity**: it squashes the inner 70% of the page horizontally into 12 vertical strips (preserving horizontal text-line stripes while blurring out individual letter stems) and compares its high-frequency line contrast against a vertical squash. If vertical line bands dominate by >15%, the photo is rotated 90° counter-clockwise.
+5. **Off-Center Spine Gutter Detection & Splitting (`--split-spreads auto`):**
+   - Handheld two-page spreads almost never have the book spine dead-center at 50% (a thumb holding the left edge often shifts the spine to 57%–63%), and uneven desk-lamp lighting breaks simple brightness-valley detectors.
+   - Instead, eBookwright computes **high-frequency vertical text-stroke density** (`|px[x, y] - px[x, y-3]| > 25`) across the middle band of the image. Smooth shadows, bright hands, and uneven lighting produce near-zero stroke density, while both pages of printed text produce dense blocks separated by a sharp low-stroke gutter right along the spine.
+   - This also distinguishes real two-page spreads from sparse sideways single pages (like Title or Copyright pages), which lack dense text blocks on both halves and are rotated upright rather than falsely split.
+   - Spreads are sliced at the detected spine with a **~2.2% safety overlap** so slight camera tilt never clips letters near the crease.
+
+### Stage 2: Local Vision OCR
+
+Each prepared page is sent to Ollama's `/api/chat` endpoint at `temperature: 0.0`:
+
+- **`glm-ocr` *(default)*:** Uses its native `"Text Recognition:"` prompt. At ~0.9B parameters it runs at ~180 tokens/sec on a 12 GB GPU (~3–8s/page), achieves **99.5%–100%** literal word accuracy on spine-split pages, and almost never drops lines.
+- **`qwen3-vl:8b`:** Runs with an expanded **16K context window** (`num_ctx: 16384`, `num_predict: 8192`) so high-res vision tokens plus its internal reasoning fit comfortably. Better at preserving `*italics*` and ignoring margin slivers, at the cost of much slower runtime (~70–130s/page).
+- Duplicate front covers are skipped during OCR (only the first cover is read as a metadata hint). Every completed page is written immediately to `ocr_cache_<model>.json`.
+
+### Stage 3: Mid-Sequence Covers, OpenCV Multi-Cover Fusion, Deduplication & Metadata
+
+1. **Mid-Sequence Cover Catcher:** To catch duplicate covers or stray back covers anywhere in the middle of a batch without running `qwen3-vl:8b` on hundreds of pages, eBookwright only screens single pages that weren't already checked as bookends AND have **<500 OCR characters** (or cover keywords like `U.S. $`, `ISBN`, `Cover printed in`), while skipping chapter starts, Tables of Contents, and copyright pages.
+2. **OpenCV + NumPy Cover Generation & Multi-Cover Fusion (`--merge-covers`):**
+   When one or more `front_cover` photos are found and OpenCV + NumPy are installed:
+   - **Perspective Rectification (`crop_book_rect_cv`):** Uses OpenCV `GrabCut` (seeded from outer border background + central foreground) and `minAreaRect` + `getPerspectiveTransform` to cleanly isolate the rectangular book cover and remove desks, keyboards, and countertops.
+   - **Automatic Best-Reference Scoring (`score_cover_cv`):** Ranks all cropped cover candidates by `megapixels^1.1 × Laplacian_sharpness^0.5 × portrait_bonus × glare_penalty`, picking the sharpest, highest-resolution, upright shot as the base reference.
+   - **SIFT + RANSAC Alignment:** If 2+ front-cover photos exist, extracts up to 4,000 SIFT keypoints per image, filters matches with Lowe's ratio test (`0.72`), and fits a perspective homography via RANSAC (`>= 30` inliers required). This accurately aligns retakes even if rotated 90°, scaled differently, or shot on a completely different table.
+   - **LAB Color Normalization:** Matches each warped cover's median and interquartile range in CIELAB space (excluding blown-out glare pixels) to the reference so warm desk light and cool overhead light blend seamlessly.
+   - **Alignment-Gated Denoising & Glare Suppression:**
+     - Pixels where aligned shots agree tightly (`<14` LAB luminance diff) are weighted-averaged with the reference to reduce sensor grain—while disagreeing pixels (e.g., from slight paperback curl) fall back to the reference to guarantee **zero ghosting**.
+     - Bright specular glare patches on the reference (`L > 160` and noticeably brighter than another aligned shot) are smoothly patched with the **darkest aligned cover pixel** using a Gaussian-feathered blend mask.
+3. **Retake Deduplication (`deduplicate_pages`):** Compares each text page against the previous 4 kept pages using `difflib.SequenceMatcher` and extracted running page numbers. If text similarity exceeds 62% (or >35% with an identical printed page number), eBookwright keeps whichever transcription is longer—automatically discarding cut-off first takes in favor of fuller retakes.
+4. **Automatic Metadata Inference (`infer_metadata`):** If `--title` or `--author` are omitted, feeds the first front-matter/cover pages to `llama3.1` to extract clean JSON `{"title", "author"}`, with a regex fallback (`Copyright © YYYY by ...`, `By ...`).
+
+### Stage 4: Optional `llama3.1` Cleanup Pass & Safeguards
+
+When `--cleanup` is enabled *(default)*:
+- `llama3.1` processes each page with strict instructions: **never summarize or rewrite**, only rejoin line-break hyphens (`Gum-midgy` → `Gummidgy`), remove garbled margin slivers from adjacent pages, and strip running page headers/numbers while preserving dialogue, scene breaks (`* * *`), and `*italics*`.
+- **Anti-Hallucination Guardrail:** If `llama3.1`'s output diverges wildly in length (<45% or >135% of raw OCR), eBookwright automatically discards it and falls back to deterministic `heuristic_cleanup`.
+- **Chapter Subtitle Safeguard (`preserve_chapter_subtitles`):** If a chapter's subtitle happens to match the book's own title (e.g., *Chapter 8: Ringworld* in *Ringworld*), running-header strippers can accidentally delete it. eBookwright cross-checks `raw_text` against `clean_text` and restores any dropped subtitle line immediately below `CHAPTER N`.
+- Results are cached in `clean_cache_*.json`.
+
+### Stage 5: Missing-Chapter Recovery, Ad Filtering, Stitching & EPUB 3 Packaging
+
+1. **Printed Table of Contents Parsing (`parse_printed_toc`):** Parses any front-matter `TABLE OF CONTENTS` (including wrapped multi-line titles) into `{chapter_num: (title, page_num)}` to cross-check subtitles and assist chapter recovery.
+2. **Trailing Publisher Ad Removal (`strip_trailing_publisher_ads`):** Scans backward from the end of the book (past trailing covers) and strips paperback mail-order coupon/advertisement pages matching ≥2 unmistakable signatures (`Available at your bookstore`, `MAIL SALES`, `Send check or money order`, `Allow at least N weeks for delivery`, `use this coupon`, `postage and handling`, `C.O.D.`, `Zip Code`).
+3. **Missing-Chapter Gap Recovery (`recover_missing_chapters`):** Small OCR models occasionally skip a floating centered `CHAPTER N` heading sitting above a large blank top margin. eBookwright inspects the numbered chapters found; if it spots a numerical gap (e.g., `Chapter 15` followed directly by `Chapter 17`), it prioritizes short chapter-opening pages (<1,650 chars) or printed-TOC page matches in that span, crops just the **top 42%** of each candidate image, and re-runs fast OCR (`top_crop_cache_*.json`) to recover the dropped chapter heading and subtitle.
+4. **Chapter Splitting & Cross-Page Stitching (`split_into_chapters`, `stitch_paragraphs`):**
+   - Scans every block on every page so chapter starts on unsplit spreads still split cleanly.
+   - Keeps pre-Chapter-1 blurbs in front matter rather than generating a bogus extra Chapter 1.
+   - Joins sentences and hyphenated words broken across page turns when the previous page ends without terminal punctuation and the next starts lowercase.
+5. **Typography & Validated EPUB 3 Output (`build_epub`):**
+   - Converts straight quotes to typographic curly quotes (`“ ”`, `‘ ’`), `--` to em-dashes (`—`), `*italics*` to `<em>`, and `* * *` to centered scene breaks, while safely XML-escaping `<`, `>`, `&`.
+   - Packages a standard EPUB 3 + EPUB 2 NCX archive (`mimetype` uncompressed first, `META-INF/container.xml`, `OEBPS/content.opf`, `toc.xhtml`, `toc.ncx`, `style.css`, `cover.jpg`/`cover.xhtml`, chapters, and embedded figures) and validates every internal XML/XHTML file with `xml.etree.ElementTree`.
+
+---
+
+## Usage Examples
 
 ```bash
 python3 ebookwright.py <input_dir> [options]
 ```
 
-### Quick Examples
-
-**1. Fast whole-book scan (recommended default)**
-Uses `glm-ocr` + auto spine-splitting + `llama3.1` cleanup + auto-detected title & author:
+**1. Recommended default (fast, full cleanup, auto title/author/covers/splitting):**
 ```bash
 python3 ebookwright.py ./book_photos
 ```
 
-**2. Specify title, author, and output path explicitly**
+**2. Explicit title, author, and output filename:**
 ```bash
 python3 ebookwright.py ./book_photos \
   --title "My Book Title" \
@@ -53,7 +158,7 @@ python3 ebookwright.py ./book_photos \
   -o ./my_book.epub
 ```
 
-**3. Use `qwen3-vl:8b` (best when italics or complex layouts matter)**
+**3. Italic-aware OCR with `qwen3-vl:8b` (best for shorter books or heavy italics):**
 ```bash
 python3 ebookwright.py ./book_photos \
   --ocr-model qwen3-vl:8b \
@@ -61,7 +166,7 @@ python3 ebookwright.py ./book_photos \
   --split-spreads auto
 ```
 
-**4. Maximum speed, raw OCR with deterministic heuristic cleanup (skip `llama3.1`)**
+**4. Fast draft without `llama3.1` cleanup (deterministic regex cleanup only):**
 ```bash
 python3 ebookwright.py ./book_photos \
   --ocr-model glm-ocr \
@@ -69,8 +174,7 @@ python3 ebookwright.py ./book_photos \
   -o fast_draft.epub
 ```
 
-**5. Tolkien / fantasy / multilingual books with heavy diacritics**
-Uses higher image resolution (`2400px`) and strict diacritic preservation:
+**5. Books with heavy diacritics (Tolkien / Elvish / Old English / multilingual):**
 ```bash
 python3 ebookwright.py ./book_photos \
   --ocr-model glm-ocr \
@@ -79,83 +183,86 @@ python3 ebookwright.py ./book_photos \
   --max-image-size 2400
 ```
 
-**6. Quick test on just the first 10 photos before running a full book**
+**6. Pick the single sharpest cover without OpenCV multi-cover merging:**
 ```bash
-python3 ebookwright.py ./book_photos --max-pages 10 -o sample.epub
+python3 ebookwright.py ./book_photos --no-merge-covers
 ```
 
 ---
 
 ## Choosing the Right Parameters
 
-### `--ocr-model`: `glm-ocr` vs `qwen3-vl:8b`
+### `--ocr-model`: `glm-ocr` vs. `qwen3-vl:8b`
 
 | Criterion | `glm-ocr` *(default)* | `qwen3-vl:8b` |
 |---|---|---|
-| **Speed (RX 6700 XT / 12 GB GPU)** | **~3–8 sec / page** (~180 tok/s) — a 350-page book takes ~20–30 min | **~70–130 sec / page** (~53 tok/s, due to internal reasoning) — best for shorter books/chapters |
-| **Literal text accuracy** | **99.5%–100%** on spine-split pages; almost never drops lines | **98%–100%** on flat single pages; occasionally drops a line on heavily curved/tilted spreads |
-| **Italics (`*word*`)** | Not preserved (outputs plain text) | Partially preserved on clear single pages |
-| **Margin slivers** | Faithfully OCRs stray text peeking in from adjacent pages (fixed by `--cleanup`) | Naturally ignores most margin slivers |
-| **Best for** | **Whole-book digitization**, fast turnaround, highest literal fidelity | Short works, heavily formatted front matter, or pages where italics matter |
+| **Speed (12 GB GPU, e.g., RX 6700 XT)** | **~3–12s / page** (~180 tok/s) — full 350-page book OCR in ~30–60 min | **~70–130s / page** (~53 tok/s, due to internal reasoning) — best for shorter books |
+| **Literal text accuracy** | **99.5%–100%** on spine-split pages; almost never drops lines | **98%–100%** on flat single pages; occasionally drops a line on tilted spreads |
+| **Italics (`*word*`)** | Plain text only (no italics) | Partially preserved on clear single pages |
+| **Margin slivers** | Reads stray text from adjacent pages (stripped by `--cleanup`) | Naturally ignores most margin slivers |
+| **Best for** | **Whole-book digitization**, fast turnaround, highest literal accuracy | Short works or pages where preserving italics matters most |
 
-### `--cleanup` vs `--no-cleanup` (`llama3.1`)
+### `--cleanup` vs. `--no-cleanup` (`llama3.1`)
 
-- **Use `--cleanup` *(default)* when:**
-  - Using `glm-ocr` (highly recommended!). `glm-ocr` leaves line-break hyphens intact (`Gum-midgy`, `bug-proof`) and reads tiny slivers of the neighboring page margin; `llama3.1` cleanly rejoins broken words and strips margin noise while preserving the author's exact prose.
-  - Your photos have running headers or stray page numbers that vary across chapters.
-- **Use `--no-cleanup` when:**
-  - You want the absolute fastest run (~2× faster overall) and don't mind occasional line-break hyphens.
-  - You want 100% raw OCR output untouched by a second language model (for example, to proofread manually in Sigil or Calibre).
-  - Note: Even with `--no-cleanup`, `ebookwright.py` still runs a fast deterministic Python pass to strip obvious page numbers, running headers, and simple line-break hyphens.
+- **Use `--cleanup` *(default)*:** Strongly recommended with `glm-ocr`. Rejoins line-break hyphens (`Gum-midgy` → `Gummidgy`), strips margin slivers from adjacent pages, and cleans up running headers. Adds ~6–8s/page on a 12 GB GPU.
+- **Use `--no-cleanup`:** Roughly **2× faster overall**, leaving raw OCR text untouched aside from a deterministic Python header/page-number/hyphen pass—ideal for a quick draft or if you plan to proofread manually in Sigil or Calibre.
 
 ### `--split-spreads`: `auto` | `always` | `never`
 
-- **`auto` *(default)*:** Rotates sideways pages upright, detects landscape spreads with a dark spine crease, and splits them cleanly down the gutter. Single-page photos (like Chapter 1 or Title/Copyright pages) are left intact.
-- **`always`:** Forces every non-cover image to split into Left + Right pages (useful if every photo in your folder is a two-page spread and lighting is very flat with minimal spine shadow).
-- **`never`:** Disables splitting completely (use if all photos are single pages, or if you want to feed unsplit spreads directly to `glm-ocr`).
+- **`auto` *(default)*:** Automatically splits landscape two-page spreads along the spine while leaving single pages (covers, title pages, copyright pages, single-page chapters) untouched.
+- **`always`:** Forces every non-cover image to split into Left + Right halves.
+- **`never`:** Disables splitting completely (use when every photo is already a single page).
 
 ### `--rotate`: `auto` | `0` | `90` | `180` | `270`
 
-- **`auto` *(default)*:** Uses directional line-periodicity analysis to detect sideways text and rotate 90° counter-clockwise automatically.
-- **`0` / `90` / `180` / `270`:** Overrides auto-detection if your entire batch was photographed at one fixed angle (degrees counter-clockwise).
+- **`auto` *(default)*:** Automatically rotates sideways text photos 90° counter-clockwise.
+- **`0` / `90` / `180` / `270`:** Overrides auto-detection if your entire batch was shot at one fixed angle (degrees counter-clockwise).
 
-### `--title` and `--author`
+### `--title`, `--author`, `--cover`, `--cover-detector`, `--merge-covers`
 
-- **Optional.** If omitted, `ebookwright.py` reads the first several pages (cover, title page, copyright page) and uses `llama3.1` (with a regex fallback) to infer the title and author automatically.
-- Pass `--title` and `--author` explicitly if your scan starts mid-book (no title/copyright page) or you want exact formatting (e.g., `"The Lord of the Rings"` instead of `"THE LORD OF THE RINGS"`).
+- **`--title` / `--author`:** Optional; auto-inferred from front matter if omitted. Pass them explicitly if your scan starts mid-book or you want specific capitalization.
+- **`--cover-detector`:** Defaults to `qwen3-vl:8b` (auto-falls back to `heuristic` if not pulled).
+- **`--merge-covers` / `--no-merge-covers`:** Defaults to `--merge-covers` (OpenCV SIFT alignment + glare suppression across all detected front covers). Pass `--no-merge-covers` to use only the single highest-scoring cropped cover, `--cover path/to/img.jpg` to force a specific file, or `--no-cover` to omit the cover.
+
+---
+
+## Photography Tips for Best Results
+
+- **Lighting:** Even, diffuse lighting beats a single bright lamp directly overhead (less glossy cover glare and fewer deep spine shadows).
+- **Flatness & focus:** Hold the book reasonably flat and keep text sharp—tiny accents (`é` vs. `ë` vs. `ê`) are only a few pixels wide on mass-market paperbacks.
+- **Keep margins clean:** Avoid letting thumbs cover text (holding the outer paper margin is fine—the spine splitter ignores hands on the edge).
+- **Retakes:** If a photo is blurred or cut off at the bottom, just take another shot immediately. Don't worry about deleting the bad take; eBookwright's deduplicator keeps the fuller version automatically.
 
 ---
 
 ## Diacritics & Special Characters (Tolkien, Elvish, Multilingual Books)
 
-If you are scanning Tolkien (*The Silmarillion*, *The Lord of the Rings*, *Unfinished Tales*) or non-English literature containing accented Latin characters (`á, é, í, ó, ú, ä, ë, ö, â, ê, î, ô, û, ā, ē, ī, ō, ū`) or Old English letters (`þ, ð, æ`):
+For books with accented Latin characters (`á, é, í, ó, ú, ä, ë, ö, â, ê, î, ô, û, ā, ē, ī, ō, ū`) or Old English letters (`þ, ð, æ`):
 
-1. **Use `--diacritics` and raise `--max-image-size 2400`:**
-   - On paperback print, an acute accent (`é`), circumflex (`ê`), and diaeresis (`ë`) can differ by only 2–3 pixels. Keeping higher resolution (`2400` instead of `1800`) preserves those marks cleanly before OCR.
-   - `--diacritics` instructs both `qwen3-vl:8b` and the `llama3.1` cleanup pass to preserve every accent and fictional spelling verbatim (e.g., *Fëanor*, *Eärendil*, *Khazad-dûm*, *Lórien*, *Aulë*) rather than "correcting" them to plain ASCII.
-2. **Photo quality matters most for diacritics:**
-   - Shoot in bright, even lighting with crisp focus, and keep pages as flat as possible.
-3. **Model tradeoff:**
-   - `glm-ocr` reads crisp diacritics reliably at high resolution (`--max-image-size 2400`).
-   - `qwen3-vl:8b` also leverages its pretraining knowledge of well-known names (like Tolkien's), which helps when a paperback accent mark is slightly faint or smudged—at the cost of much slower runtime.
+1. Pass **`--diacritics`** and raise **`--max-image-size 2400`** so small diacritical marks aren't softened by downscaling and `llama3.1` never normalizes fictional/foreign spellings to ASCII (*Fëanor*, *Khazad-dûm*, *Lórien*, *Aulë*).
+2. Shoot in crisp focus with even lighting—image sharpness has the biggest impact on distinguishing `é`, `ê`, and `ë`.
 
 ---
 
-## Maps, Runes (Dwarvish / Cirth, Elvish / Tengwar), and Illustrations
+## Maps, Runes (Dwarvish / Elvish Script), and Illustrations
 
-### What `ebookwright.py` handles automatically today
-- **Full-page maps, diagrams, and illustrations:** If you include `_map`, `_fig`, `_illus`, or `_plate` in the filename (for example, `PXL_20261206_234500_map.jpg` or `012_middle_earth_fig.jpg`), `ebookwright.py` skips OCR on that file and embeds it directly as a full-page `<figure>` image at that exact spot in the EPUB.
-- **Book covers & back covers (multi-cover fusion):** `ebookwright.py` classifies bookend photos (first 3 & last 3) plus any low-text mid-sequence pages (`< 500` chars) with **`qwen3-vl:8b`** into 4 classes (`front_cover`, `back_cover`, `title_page`, `text_page`). Back covers are automatically excluded from story prose. When multiple front-cover photos exist (e.g., retakes at the start and end of a scan) and `--merge-covers` is enabled *(default)*, `ebookwright.py` uses **OpenCV + NumPy**:
-  1. Perspective-crops every cover via GrabCut + minimum-area rectangle fitting.
-  2. Picks the sharpest, largest-in-frame, least-glare cover as the reference.
-  3. Aligns all duplicate front-cover photos onto the reference via SIFT + RANSAC homography (even if rotated 90° or shot on a different surface), matches color/exposure in LAB space, and applies alignment-gated denoising + glare-masked highlight suppression.
-  *(Use `--no-merge-covers` to keep only the single best cropped cover, or `--cover path/to/cover.jpg` / `--no-cover` to override.)*
+- **Full-page maps, plates, and illustrations:** Include `_map`, `_fig`, `_illus`, or `_plate` in the filename (e.g., `20261206_234500_middle_earth_map.jpg`). eBookwright skips OCR on that file and embeds it directly as a full-page `<figure>` at that exact spot in the EPUB.
+- **Inline graphics mixed with text on the same page** (e.g., a 2-line Dwarvish Cirth rune inscription or the One Ring Tengwar verse mid-paragraph):
+  - Neither local nor cloud OCR can convert Tengwar/Cirth into portable e-reader text (Tengwar isn't in standard Unicode, so e-readers can't render it without embedded custom fonts—official e-books embed cropped images instead).
+  - eBookwright does not yet run a separate figure-bounding-box layout detector to auto-clip mid-page drawings.
+  - **Workaround:** Crop any inline rune inscription or small diagram into its own image file named with `_fig` placed right after the page where it appears (e.g., `..._a_fig.jpg`), and eBookwright will embed it cleanly in reading order.
 
-### What `ebookwright.py` does *not* handle automatically
-- **Inline graphics mixed with text on the same page** (such as a two-line Dwarvish Cirth rune inscription, the One Ring Tengwar verse, or a small sketch embedded mid-chapter):
-  - **Why OCR can't turn runes into text:** Tengwar (Elvish script) is not in standard Unicode, and Cirth/runes vary by font—even if transcribed, standard e-readers (Kindle, Kobo, Apple Books) cannot display them without custom embedded fonts. Official e-books embed them as **cropped images**.
-  - **Why auto-cropping inline graphics isn't built in yet:** Pure vision-OCR models like `glm-ocr` output text, not pixel bounding boxes for illustrations. Automatically clipping a mid-page rune inscription requires an additional document layout detector (such as DocLayout-YOLO, Surya, or Marker) to detect figure bounding boxes, mask them out of the page, crop them, and insert an `<img>` tag between the surrounding paragraphs.
-  - **Practical workaround today:** Crop any inline rune inscription or small map manually into its own image file named with `_fig` (ordered right after the page where it appears, e.g. `PXL_..._a_fig.jpg`), and `ebookwright.py` will embed it cleanly in the EPUB flow.
+---
+
+## Hardware & Performance Notes
+
+- **GPU strongly recommended:** Ollama runs automatically on NVIDIA (CUDA), Apple Silicon (Metal), and AMD (ROCm / Vulkan).
+  - *AMD Linux tip:* On some RDNA2 GPUs (e.g., RX 6700 XT / Navi 22), if Ollama falls back to CPU, setting `HSA_OVERRIDE_GFX_VERSION=10.3.0` for ROCm or enabling Ollama's Vulkan backend restores full GPU speed.
+- **Typical throughput (AMD RX 6700 XT, 12 GB VRAM):**
+  - `glm-ocr`: ~175–190 tok/s (~3–12s per page)
+  - `llama3.1` cleanup: ~6–8s per page
+  - `qwen3-vl:8b` cover classification (384px thumbnail): ~3–6s per bookend image
+  - Full 340-page novel (`glm-ocr` + `llama3.1` + 3-cover OpenCV fusion): **~60–75 minutes** end-to-end; subsequent rebuilds from `.ebookwright_cache/` take **<1 minute**.
 
 ---
 
@@ -194,13 +301,16 @@ options:
 
 ## Running Tests
 
-`test_ebookwright.py` uses self-contained fixture photos in `test_data/` (keeping original `YYYYMMDD_HHMMSSmmm` timestamp prefixes for chronological sorting, with descriptive suffixes for each edge case) and tests cover vs. warm cream paper detection, 4-class `qwen3-vl:8b` cover/back-cover classification, OpenCV 3-cover SIFT fusion, sideways orientation, off-center spine splitting, cut-off duplicate retake handling, Chapter 16 top-crop gap recovery, chapter subtitle preservation, trailing publisher-ad filtering, curly quotes, printed TOC parsing, and `_map` illustration tags:
+`test_ebookwright.py` includes **18 unit and integration tests** backed by 14 self-contained fixture photographs in `test_data/` (preserving original `YYYYMMDD_HHMMSSmmm` timestamp prefixes with descriptive suffixes for each edge case):
+
+- **15 fast offline tests (~8 seconds, CPU-only, no Ollama required):** smart quotes & XML escaping, running-header/hyphen cleanup, cross-page paragraph stitching, cut-off retake deduplication, mid-page chapter splitting & front-matter blurb handling, chapter subtitle restoration, wrapped TOC parsing, trailing publisher-ad filtering, `_map`/`_fig` tags, cover heuristic fallback, sideways orientation detection, 9-photo off-center spine splitting, and **3-cover OpenCV SIFT homography + glare fusion**.
+- **3 live Ollama tests (skipped automatically if Ollama isn't running):** 4-class `qwen3-vl:8b` front/back cover classification, top-crop missing-chapter recovery, and full end-to-end EPUB build + cache resume.
 
 ```bash
-# Run all unit + live Ollama integration tests
+# Run all 18 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
 python3 -m unittest -v test_ebookwright.py
 
-# Run fast unit tests only (skip live Ollama integration test)
+# Run the 15 fast offline unit tests only (~8 seconds)
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
@@ -208,7 +318,9 @@ EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 
 ## Docker & CI/CD
 
-### Build & Test Locally with Docker
+### Build & Run Locally with Docker
+If you prefer not to install OpenCV/NumPy into your host Python environment:
+
 ```bash
 docker build -t ebookwright:local .
 
@@ -216,7 +328,7 @@ docker build -t ebookwright:local .
 docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
   python3 -m unittest -v test_ebookwright.py
 
-# Run ebookwright against a local book photo folder using host Ollama
+# Convert a local folder of book photos using Ollama running on the host
 docker run --rm --add-host=host.docker.internal:host-gateway \
   -v /path/to/book_photos:/data \
   -v /path/to/output:/out \
@@ -226,6 +338,7 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 ```
 
 ### GitHub Actions Pipeline
-`.github/workflows/ci.yml` automatically triggers on pull requests from **`dev` → `main`**, builds the Docker image with BuildKit layer caching, smoke-tests the CLI, and runs the 15 practical offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
-
-
+`.github/workflows/ci.yml` automatically runs on pull requests from **`dev` → `main`**:
+1. Builds the Docker image with BuildKit and GitHub Actions layer caching (`cache-from: type=gha`).
+2. Smoke-tests `python3 ebookwright.py --help` inside the container.
+3. Runs the 15 practical offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container (skipping the 3 live-Ollama GPU tests cleanly).
