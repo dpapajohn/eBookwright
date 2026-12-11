@@ -53,7 +53,7 @@ python3 ebookwright.py ./book_photos --max-pages 10 -o sample.epub
 python3 ebookwright.py ./book_photos
 ```
 
-Your finished `.epub` file will be saved in the current directory (or wherever `-o` points), ready to open in Calibre, Apple Books, Kobo, Kindle, or KOReader.
+Your finished `.epub` file will be saved in the current directory as `Title-AuthorLastname,AuthorFirstname.epub` (for example, `Ringworld-Niven,Larry.epub`, or wherever `-o` points), ready to open in Calibre, Apple Books, Kobo, Kindle, or KOReader.
 
 ### 5. Interrupting & Resuming Long Scans
 A 350-page novel takes roughly **45–75 minutes** on a mid-range GPU (e.g., 12 GB VRAM). Every page's OCR result, cover classification, and cleanup output is saved incrementally in `<input_dir>/.ebookwright_cache/`. If you press `Ctrl+C` or reboot, re-running the exact same command picks up right where it left off without re-processing completed pages.
@@ -116,13 +116,16 @@ Each prepared page is sent to Ollama's `/api/chat` endpoint at `temperature: 0.0
 3. **Retake Deduplication (`deduplicate_pages`):** Compares each text page against the previous 4 kept pages using `difflib.SequenceMatcher` and extracted running page numbers. If text similarity exceeds 62% (or >35% with an identical printed page number), eBookwright keeps whichever transcription is longer—automatically discarding cut-off first takes in favor of fuller retakes.
 4. **Automatic Metadata Inference (`infer_metadata`):** If `--title` or `--author` are omitted, feeds the first front-matter/cover pages to `llama3.1` to extract clean JSON `{"title", "author"}`, with a regex fallback (`Copyright © YYYY by ...`, `By ...`).
 
-### Stage 4: Optional `llama3.1` Cleanup Pass & Safeguards
+### Stage 4: Optional `llama3.1` Cleanup Pass & Anti-Chatter Safeguards
 
-When `--cleanup` is enabled *(default)*:
-- `llama3.1` processes each page with strict instructions: **never summarize or rewrite**, only rejoin line-break hyphens (`Gum-midgy` → `Gummidgy`), remove garbled margin slivers from adjacent pages, and strip running page headers/numbers while preserving dialogue, scene breaks (`* * *`), and `*italics*`.
-- **Anti-Hallucination Guardrail:** If `llama3.1`'s output diverges wildly in length (<45% or >135% of raw OCR), eBookwright automatically discards it and falls back to deterministic `heuristic_cleanup`.
-- **Chapter Subtitle Safeguard (`preserve_chapter_subtitles`):** If a chapter's subtitle happens to match the book's own title (e.g., *Chapter 8: Ringworld* in *Ringworld*), running-header strippers can accidentally delete it. eBookwright cross-checks `raw_text` against `clean_text` and restores any dropped subtitle line immediately below `CHAPTER N`.
-- Results are cached in `clean_cache_*.json`.
+Chat-tuned LLMs love adding conversational preambles (*"Here is the cleaned page text:"*) and postscripts (*"Note: I fixed two hyphens..."*). When `--cleanup` is enabled *(default)*, eBookwright uses a **3-layer defense** so LLM chatter never leaks into your book:
+
+1. **Layer 1 — Grammar-Constrained Structured JSON Output (`CLEANUP_JSON_SCHEMA`):** Instead of free-form text, Ollama enforces a JSON schema with two fields: a private `"notes"` scratchpad (where the model can describe what it changed, which eBookwright discards) and `"cleaned_text"` (the only text read into the book). Instructions live in a dedicated `system` message while the `user` message contains strictly the raw OCR text.
+2. **Layer 2 — Source-Grounded Chatter Stripping (`strip_ungrounded_llm_chatter`):** Checks leading and trailing lines of `cleaned_text` against the word set of `raw_text`. Any added preamble, postscript, or stray running header that isn't grounded in the raw OCR (<35% word overlap) is stripped automatically.
+3. **Layer 3 — Fidelity, Paragraph-Structure & Subtitle Guardrails (`validate_cleaned_page`, `preserve_chapter_subtitles`):**
+   - Verifies length sanity (45%–135%), normalized word-sequence similarity (≥85%), and **paragraph-count preservation** (catching cases where an LLM collapses dialogue into a single run-on paragraph), automatically falling back to deterministic `heuristic_cleanup` if any check fails.
+   - Cross-checks `raw_text` against `clean_text` to restore any chapter subtitle immediately below `CHAPTER N` that was stripped because it matched the book's own title.
+- Results are cached in `clean_cache_*.json` (and re-validated on load so cached runs also benefit from the guardrails).
 
 ### Stage 5: Missing-Chapter Recovery, Ad Filtering, Stitching & EPUB 3 Packaging
 
@@ -301,9 +304,9 @@ options:
 
 ## Running Tests
 
-`test_ebookwright.py` includes **18 unit and integration tests** backed by 14 self-contained fixture photographs in `test_data/` (preserving original `YYYYMMDD_HHMMSSmmm` timestamp prefixes with descriptive suffixes for each edge case):
+`test_ebookwright.py` includes **22 unit and integration tests** backed by 14 self-contained fixture photographs in `test_data/` (preserving original `YYYYMMDD_HHMMSSmmm` timestamp prefixes with descriptive suffixes for each edge case):
 
-- **15 fast offline tests (~8 seconds, CPU-only, no Ollama required):** smart quotes & XML escaping, running-header/hyphen cleanup, cross-page paragraph stitching, cut-off retake deduplication, mid-page chapter splitting & front-matter blurb handling, chapter subtitle restoration, wrapped TOC parsing, trailing publisher-ad filtering, `_map`/`_fig` tags, cover heuristic fallback, sideways orientation detection, 9-photo off-center spine splitting, and **3-cover OpenCV SIFT homography + glare fusion**.
+- **19 fast offline tests (~8 seconds, CPU-only, no Ollama required):** smart quotes & XML escaping, structured JSON cleanup & `"notes"` discarding, source-grounded LLM chatter stripping, collapsed-paragraph rejection, `Title-AuthorLastname,AuthorFirstname.epub` naming, running-header/hyphen cleanup, cross-page paragraph stitching, cut-off retake deduplication, mid-page chapter splitting & front-matter blurb handling, chapter subtitle restoration, wrapped TOC parsing, trailing publisher-ad filtering, `_map`/`_fig` tags, cover heuristic fallback, sideways orientation detection, 9-photo off-center spine splitting, and **3-cover OpenCV SIFT homography + glare fusion**.
 - **3 live Ollama tests (skipped automatically if Ollama isn't running):** 4-class `qwen3-vl:8b` front/back cover classification, top-crop missing-chapter recovery, and full end-to-end EPUB build + cache resume.
 
 ```bash

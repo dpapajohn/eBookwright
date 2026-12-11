@@ -731,15 +731,21 @@ def ollama_chat(
     num_ctx: int = 8192,
     num_predict: int = 4096,
     timeout: int = 300,
+    system_prompt: Optional[str] = None,
+    response_format: Optional[Dict] = None,
 ) -> str:
+    messages: List[Dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
     msg: Dict = {"role": "user", "content": prompt}
     if image_path is not None:
         with open(image_path, "rb") as f:
             msg["images"] = [base64.b64encode(f.read()).decode("utf-8")]
+    messages.append(msg)
 
-    payload = {
+    payload: Dict = {
         "model": model,
-        "messages": [msg],
+        "messages": messages,
         "stream": False,
         "options": {
             "temperature": 0.0,
@@ -747,6 +753,8 @@ def ollama_chat(
             "num_predict": num_predict,
         },
     }
+    if response_format is not None:
+        payload["format"] = response_format
     url = ollama_url.rstrip("/") + "/api/chat"
     req = urllib.request.Request(
         url,
@@ -800,6 +808,126 @@ def ocr_page(ollama_url: str, model: str, image_path: str, diacritics: bool) -> 
     )
 
 
+CLEANUP_JSON_SCHEMA: Dict = {
+    "type": "object",
+    "properties": {
+        "notes": {"type": "string"},
+        "cleaned_text": {"type": "string"},
+    },
+    "required": ["notes", "cleaned_text"],
+}
+
+
+def _word_set(text: str) -> Set[str]:
+    """Return normalized lowercase words, including de-hyphenated joins from line breaks."""
+    joined = re.sub(r"([A-Za-z])-\s*([a-z])", r"\1\2", text)
+    words = set(re.findall(r"[a-z0-9']+", text.lower()))
+    words.update(re.findall(r"[a-z0-9']+", joined.lower()))
+    return words
+
+
+def strip_ungrounded_llm_chatter(raw_text: str, cleaned_text: str, book_title: str = "") -> str:
+    """
+    Layer 2 guardrail: strip any leading or trailing LLM commentary/preamble/postscript
+    (e.g. 'Here is the cleaned page text:', 'Note: I corrected...') that is not grounded
+    in the raw OCR source text, plus stray standalone running-header lines matching book_title.
+    """
+    raw_words = _word_set(raw_text)
+    if not raw_words:
+        return cleaned_text.strip()
+
+    title_upper = book_title.upper().strip()
+    lines = [ln.rstrip() for ln in cleaned_text.strip().splitlines()]
+
+    def is_ungrounded_chatter(line: str, is_edge: bool) -> bool:
+        st = line.strip()
+        if not st:
+            return False
+        # Never strip genuine chapter headings
+        if CHAPTER_HEAD_RE.match(st) or PROLOGUE_RE.match(st) or st in ("* * *", "***", "---"):
+            return False
+        # Strip stray standalone running header at top/bottom (e.g. "RINGWORLD")
+        if is_edge and title_upper and re.match(
+            rf"^(?:\d{{1,4}}\s+)?{re.escape(title_upper)}(?:\s+\d{{1,4}})?$", st, re.I
+        ):
+            return True
+        # Common explicit LLM meta-chatter preambles/postscripts
+        if re.match(
+            r"^(?:here(?:'s| is) the (?:cleaned|corrected|transcribed)|note:|i (?:have )?(?:cleaned|corrected|removed|rejoined|fixed)|cleaned (?:page )?text:)",
+            st,
+            re.I,
+        ):
+            return True
+        # Source-grounding check on leading/trailing lines
+        if is_edge:
+            wds = re.findall(r"[a-z0-9']+", st.lower())
+            if len(wds) >= 3:
+                overlap = sum(1 for w in wds if w in raw_words) / len(wds)
+                if overlap < 0.35:
+                    return True
+        return False
+
+    # Trim ungrounded lines from top
+    while lines:
+        if not lines[0].strip():
+            lines.pop(0)
+            continue
+        if is_ungrounded_chatter(lines[0], is_edge=True):
+            lines.pop(0)
+            continue
+        break
+
+    # Trim ungrounded lines from bottom
+    while lines:
+        if not lines[-1].strip():
+            lines.pop()
+            continue
+        if is_ungrounded_chatter(lines[-1], is_edge=True):
+            lines.pop()
+            continue
+        break
+
+    return "\n".join(lines).strip()
+
+
+def validate_cleaned_page(raw_text: str, cleaned_text: str, book_title: str = "") -> str:
+    """
+    Layers 2 & 3 guardrail: strip any ungrounded chatter, restore dropped chapter
+    subtitles, and verify paragraph structure & textual fidelity against raw OCR.
+    Falls back cleanly to deterministic heuristic_cleanup if the LLM collapsed
+    paragraphs or drifted too far from the source text.
+    """
+    fallback = preserve_chapter_subtitles(raw_text, heuristic_cleanup(raw_text, book_title))
+    if not cleaned_text or not cleaned_text.strip():
+        return fallback
+
+    scrubbed = strip_ungrounded_llm_chatter(raw_text, cleaned_text, book_title)
+    scrubbed = preserve_chapter_subtitles(raw_text, scrubbed)
+    if not scrubbed:
+        return fallback
+
+    # Guard 1: length sanity check
+    if len(scrubbed) < len(raw_text) * 0.45 or len(scrubbed) > len(raw_text) * 1.35:
+        return fallback
+
+    # Guard 2: paragraph-collapse check (catches LLM flattening dialogue into 1 run-on paragraph)
+    raw_paras = [p for p in re.split(r"\n\s*\n", fallback.strip()) if p.strip()]
+    clean_paras = [p for p in re.split(r"\n\s*\n", scrubbed.strip()) if p.strip()]
+    if len(raw_paras) >= 4 and len(clean_paras) < max(2, int(len(raw_paras) * 0.55)):
+        return fallback
+
+    # Guard 3: source-grounding fidelity check (allows legitimately removing margin slivers
+    # while rejecting paraphrasing or hallucinated text)
+    raw_words = _word_set(raw_text)
+    clean_words = re.findall(r"[a-z0-9']+", scrubbed.lower())
+    if clean_words and raw_words:
+        grounded_frac = sum(1 for w in clean_words if w in raw_words) / len(clean_words)
+        if grounded_frac < 0.88:
+            return fallback
+
+    return scrubbed
+
+
 def cleanup_with_llama(
     ollama_url: str,
     cleanup_model: str,
@@ -807,7 +935,11 @@ def cleanup_with_llama(
     book_title: str,
     diacritics: bool,
 ) -> str:
-    """Use llama3.1 to fix OCR artifacts without altering the author's prose."""
+    """
+    Use llama3.1 with grammar-constrained Structured JSON Output (Layer 1) plus
+    source-grounded chatter stripping & fidelity guardrails (Layers 2-3) to fix
+    OCR artifacts without altering prose or leaking conversational chatter.
+    """
     if not raw_text.strip() or len(raw_text.strip()) < 40:
         return raw_text.strip()
 
@@ -816,30 +948,41 @@ def cleanup_with_llama(
         if diacritics
         else "- Keep fictional/proper names and unusual spellings intact.\n"
     )
-    prompt = (
-        "You are cleaning raw OCR output from a single page of a book.\n"
+    system_prompt = (
+        "You are a precision OCR post-processor for book pages.\n"
         f"Book title (for stripping running headers): {book_title or 'Unknown'}\n\n"
-        "STRICT RULES:\n"
+        "Respond with a JSON object containing two fields:\n"
+        '1. "notes": brief private scratchpad of edits made (discarded by caller).\n'
+        '2. "cleaned_text": ONLY the cleaned book page text—NEVER include preambles, commentary, or notes here.\n\n'
+        "STRICT RULES FOR cleaned_text:\n"
         "- Do NOT summarize, paraphrase, add, or rewrite any sentences.\n"
+        "- PRESERVE all paragraph breaks (blank lines between paragraphs, especially dialogue).\n"
         "- Rejoin words split by line-break hyphens (e.g. 'bug-proof' -> 'bugproof' if hyphenated across a line, 'Gum-midgy' -> 'Gummidgy'). Keep genuine compound hyphens.\n"
         "- Remove any garbled partial-line fragments from an adjacent page margin peeking into the edge.\n"
         "- Remove running page headers (like the book title or chapter title repeated at the very top) and standalone page numbers, EXCEPT ALWAYS KEEP real 'CHAPTER N' headings AND the chapter title/subtitle line immediately beneath 'CHAPTER N' (even if the chapter title is identical to the book title!).\n"
-        "- Preserve paragraph breaks, scene breaks (* * *), dialogue quotes, and any *italics*.\n"
+        "- Preserve scene breaks (* * *), dialogue quotes, and any *italics*.\n"
         f"{diacritic_note}"
-        "- Output ONLY the cleaned page text with no commentary or markdown code fences.\n\n"
-        "RAW OCR TEXT:\n"
-        f"{raw_text}"
     )
-    cleaned = ollama_chat(
+    resp = ollama_chat(
         ollama_url,
         cleanup_model,
-        prompt=prompt,
+        prompt=raw_text,
+        system_prompt=system_prompt,
+        response_format=CLEANUP_JSON_SCHEMA,
         num_ctx=8192,
         num_predict=4096,
     )
-    if not cleaned or len(cleaned) < len(raw_text) * 0.45 or len(cleaned) > len(raw_text) * 1.35:
-        return heuristic_cleanup(raw_text, book_title)
-    return preserve_chapter_subtitles(raw_text, cleaned)
+
+    cleaned = ""
+    try:
+        parsed = json.loads(resp)
+        if isinstance(parsed, dict):
+            cleaned = str(parsed.get("cleaned_text", "")).strip()
+    except json.JSONDecodeError:
+        # Fallback if a custom model ignored JSON formatting
+        cleaned = resp
+
+    return validate_cleaned_page(raw_text, cleaned, book_title)
 
 
 def preserve_chapter_subtitles(raw_text: str, cleaned_text: str) -> str:
@@ -1502,6 +1645,40 @@ def xhtml_page(title: str, body: str) -> str:
     )
 
 
+def format_epub_filename(title: str, author: str) -> str:
+    """
+    Format default EPUB filename as: Title-AuthorLastname,AuthorFirstname.epub
+    Examples:
+      ("RINGWORLD", "Larry Niven") -> "Ringworld-Niven,Larry.epub"
+      ("The Hobbit", "J. R. R. Tolkien") -> "The_Hobbit-Tolkien,J.R.R.epub"
+    """
+    clean_title = title.strip()
+    if clean_title.isupper():
+        clean_title = clean_title.title()
+    clean_title = re.sub(r"[^A-Za-z0-9._\s-]+", "", clean_title).strip()
+    clean_title = re.sub(r"\s+", "_", clean_title) or "Book"
+
+    clean_author = re.sub(r"[^A-Za-z0-9.,\s'-]+", "", author or "").strip()
+    if not clean_author or clean_author.lower() == "unknown author":
+        return f"{clean_title}-Unknown.epub"
+
+    if "," in clean_author:
+        last, first = [p.strip() for p in clean_author.split(",", 1)]
+        last_tok = re.sub(r"\s+", "", last)
+        first_tok = re.sub(r"\s+", "", first).rstrip(".")
+        author_part = f"{last_tok},{first_tok}" if first_tok else last_tok
+    else:
+        parts = clean_author.split()
+        if len(parts) == 1:
+            author_part = parts[0]
+        else:
+            last_tok = parts[-1]
+            first_tok = "".join(parts[:-1]).rstrip(".")
+            author_part = f"{last_tok},{first_tok}"
+
+    return f"{clean_title}-{author_part}.epub"
+
+
 def build_epub(
     out_epub: Path,
     title: str,
@@ -1853,7 +2030,7 @@ def main() -> None:
             continue
         if args.cleanup:
             if rec["page_id"] in clean_cache:
-                rec["clean_text"] = preserve_chapter_subtitles(rec.get("raw_text", ""), clean_cache[rec["page_id"]])
+                rec["clean_text"] = validate_cleaned_page(rec.get("raw_text", ""), clean_cache[rec["page_id"]], title)
             else:
                 t0 = time.time()
                 rec["clean_text"] = cleanup_with_llama(
@@ -1879,8 +2056,7 @@ def main() -> None:
         diacritics=args.diacritics,
     )
     _, chapters = split_into_chapters(deduped, toc_map=toc_map)
-    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "", title).strip().replace(" ", "_") or "book"
-    out_epub = args.output or (Path.cwd() / f"{safe_name}.epub")
+    out_epub = args.output or (Path.cwd() / format_epub_filename(title, author))
     build_epub(out_epub, title, author, cover_path, chapters)
     print(
         f"\nDone! Wrote {out_epub} ({out_epub.stat().st_size:,} bytes, {len(chapters)} chapter(s)).",

@@ -12,12 +12,14 @@ Run only fast unit tests (skip live Ollama integration test):
 """
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -244,6 +246,66 @@ class TestTextAndFormattingEdgeCases(unittest.TestCase):
         self.assertTrue(bool(ebookwright.ILLUS_RE.search("PXL_20261206_fig")))
         self.assertTrue(bool(ebookwright.ILLUS_RE.search("012_runes_illus")))
         self.assertFalse(bool(ebookwright.ILLUS_RE.search("PXL_20261206_233847856")))
+
+    def test_strip_ungrounded_llm_chatter_removes_ch1_ch2_leaks(self):
+        # Exact Chapter 1 (0014_S) preamble + postscript chatter observed from llama3.1
+        raw = (
+            '"It\'s been a long time since college. You had a commercial empire once, didn\'t you?"\n\n'
+            '"Yes, we dealt with the Trinocs. Largely through robots, as I recall."'
+        )
+        leaky = (
+            "Here is the cleaned page text:\n\n"
+            + raw
+            + "\n\nNote: I corrected some minor errors in word rejoining and punctuation to maintain the original text's integrity."
+        )
+        scrubbed = ebookwright.strip_ungrounded_llm_chatter(raw, leaky, book_title="Ringworld")
+        self.assertNotIn("Here is the cleaned page text", scrubbed)
+        self.assertNotIn("Note: I corrected", scrubbed)
+        self.assertIn("commercial empire once", scrubbed)
+        self.assertIn("Largely through robots", scrubbed)
+
+    def test_validate_cleaned_page_rejects_collapsed_dialogue_paragraphs(self):
+        # Regression on Chapter 2 page 20 (0026_L) where llama3.1 flattened 6 dialogue paragraphs into 1
+        raw = (
+            '"It became apparent to us that the kzinti were evolving at a furious rate."\n\n'
+            '"Evolving?"\n\n'
+            "Nessus snarled a word in the Hero's Tongue. Louis jumped.\n\n"
+            '"Yes," said Speaker-To-Animals, "I thought that was what you said."\n\n'
+            '"Evolution depends on the survival of the fittest."\n\n'
+            '"But there would be no point! We could not win a war!"'
+        )
+        collapsed = "Here is the cleaned page text:\n\n" + " ".join(p.strip() for p in raw.split("\n\n"))
+        validated = ebookwright.validate_cleaned_page(raw, collapsed, book_title="Ringworld")
+        self.assertNotIn("Here is the cleaned page text", validated)
+        # Should fall back to heuristic_cleanup preserving all 6 paragraphs
+        self.assertEqual(len([p for p in validated.split("\n\n") if p.strip()]), 6)
+
+    def test_cleanup_with_llama_uses_structured_json_and_discards_notes(self):
+        raw = (
+            "Safely in his office, Louis barred the door and turned on the bug-\nproof set.\n\n"
+            '"Okay. Who needs refreshment?"'
+        )
+        fake_resp = json.dumps(
+            {
+                "notes": "Here is the cleaned page text: I rejoined bug-proof to bugproof.",
+                "cleaned_text": (
+                    "Safely in his office, Louis barred the door and turned on the bugproof set.\n\n"
+                    '"Okay. Who needs refreshment?"'
+                ),
+            }
+        )
+        with mock.patch.object(ebookwright, "ollama_chat", return_value=fake_resp) as m_chat:
+            cleaned = ebookwright.cleanup_with_llama("http://localhost:11434", "llama3.1", raw, "Ringworld", False)
+            self.assertEqual(m_chat.call_args.kwargs.get("response_format"), ebookwright.CLEANUP_JSON_SCHEMA)
+            self.assertIn("system_prompt", m_chat.call_args.kwargs)
+        self.assertNotIn("Here is the cleaned page text", cleaned)
+        self.assertIn("bugproof set.", cleaned)
+
+    def test_format_epub_filename(self):
+        self.assertEqual(ebookwright.format_epub_filename("RINGWORLD", "Larry Niven"), "Ringworld-Niven,Larry.epub")
+        self.assertEqual(ebookwright.format_epub_filename("The Hobbit", "J. R. R. Tolkien"), "The_Hobbit-Tolkien,J.R.R.epub")
+        self.assertEqual(ebookwright.format_epub_filename("Republic", "Plato"), "Republic-Plato.epub")
+        self.assertEqual(ebookwright.format_epub_filename("Notes", "Unknown Author"), "Notes-Unknown.epub")
 
 
 @unittest.skipUnless(pics_available(), f"Test fixture photos not found in {TEST_DATA_DIR}")
