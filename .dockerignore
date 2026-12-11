@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+__pycache__
+*.py[cod]
+.ebookwright_cache
+.ebookie_cache
+.pytest_cache
+.venv
+venv
+*.epub
+.DS_Store

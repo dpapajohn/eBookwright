@@ -204,3 +204,28 @@ python3 -m unittest -v test_ebookwright.py
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
+---
+
+## Docker & CI/CD
+
+### Build & Test Locally with Docker
+```bash
+docker build -t ebookwright:local .
+
+# Run the 15 practical offline unit tests inside the container
+docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
+  python3 -m unittest -v test_ebookwright.py
+
+# Run ebookwright against a local book photo folder using host Ollama
+docker run --rm --add-host=host.docker.internal:host-gateway \
+  -v /path/to/book_photos:/data \
+  -v /path/to/output:/out \
+  ebookwright:local \
+  python3 ebookwright.py /data -o /out/book.epub \
+  --ollama-url http://host.docker.internal:11434
+```
+
+### GitHub Actions Pipeline
+`.github/workflows/ci.yml` automatically triggers on pull requests from **`dev` → `main`**, builds the Docker image with BuildKit layer caching, smoke-tests the CLI, and runs the 15 practical offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
+
+
