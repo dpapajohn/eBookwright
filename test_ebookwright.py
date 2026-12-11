@@ -370,6 +370,7 @@ class TestTextAndFormattingEdgeCases(unittest.TestCase):
                     "clean_text": (
                         "His office is bug-proof. Later he turned on the bugproof set again. "
                         "Twenty-four hours passed. Another twenty-four hours went by. "
+                        "He was cold-blooded and stammered Ye-es softly. "
                         "A Gum-midgy orchid-thing chattered angrily."
                     ),
                 }
@@ -391,18 +392,22 @@ class TestTextAndFormattingEdgeCases(unittest.TestCase):
                     diacritics=False,
                     use_llm=True,
                 )
-                # Corpus rules handled bug-proof (auto-join) and twenty-four (auto-keep, 2+ times)
+                # Corpus/compound rules handled bug-proof, twenty-four, cold-blooded, Ye-es
                 # Only Gum-midgy and orchid-thing should have been queried to llama3.1
                 prompt_sent = m_chat.call_args.kwargs["prompt"]
                 self.assertNotIn('token="bug-proof"', prompt_sent)
                 self.assertNotIn('token="twenty-four"', prompt_sent)
                 self.assertNotIn('token="Twenty-four"', prompt_sent)
+                self.assertNotIn('token="cold-blooded"', prompt_sent)
+                self.assertNotIn('token="Ye-es"', prompt_sent)
                 self.assertIn('token="Gum-midgy"', prompt_sent)
                 self.assertIn('token="orchid-thing"', prompt_sent)
 
             txt = out_pages[0]["clean_text"]
             self.assertIn("is bugproof.", txt)          # corpus auto-join
             self.assertIn("twenty-four hours", txt)     # corpus auto-keep
+            self.assertIn("cold-blooded", txt)          # deterministic compound auto-keep
+            self.assertIn("Ye-es", txt)                 # deterministic stutter auto-keep
             self.assertIn("Gummidgy", txt)              # LLM join
             self.assertIn("orchid-thing", txt)          # LLM conservative keep
             self.assertEqual(stats["corpus_joined"], 1)

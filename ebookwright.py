@@ -1473,6 +1473,51 @@ def strip_cross_page_slivers(pages: List[Dict]) -> List[Dict]:
     return pages
 
 
+HYPHEN_COMPOUND_PREFIXES = {
+    "self", "half", "non", "ex", "near", "all", "well", "ill", "mid", "sub", "pre", "post",
+    "anti", "semi", "multi", "quasi", "pseudo", "co", "by", "re", "un", "over", "under", "out",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand",
+    "first", "second", "third", "fourth", "fifth", "tenth", "double", "triple", "single",
+    "high", "low", "long", "short", "full", "wide", "deep", "hard", "soft", "cold", "hot",
+    "dark", "light", "bright", "black", "white", "red", "blue", "green", "gray", "grey", "silver", "gold",
+}
+HYPHEN_COMPOUND_SUFFIXES = {
+    "looking", "sounding", "tasting", "smelling", "feeling", "acting", "making", "getting",
+    "winning", "sending", "turning", "glowing", "shining", "using", "sleeping", "moving",
+    "colored", "shaped", "sized", "covered", "haired", "eyed", "legged", "handed", "fingered",
+    "toothed", "headed", "necked", "armed", "sided", "ended", "blooded", "minded", "hearted",
+    "powered", "built", "made", "born", "bred", "based", "laden", "dulled", "induced", "tapered",
+    "equipped", "knobbed", "maned", "curled", "drawn", "circuited", "lit", "burnt", "struck",
+    "like", "style", "type", "free", "proof", "wide", "deep", "high", "long", "old", "odd",
+    "conscious", "confident", "hour", "year", "inch", "foot", "pound", "story", "day", "night",
+    "and", "or", "to", "of", "for", "from", "on", "off", "in", "out", "up", "down", "than", "a",
+}
+
+
+def _is_obvious_compound_or_stutter(tok: str, corpus_words: Counter) -> bool:
+    """Return True if a hyphenated token is clearly a stutter, compound, or two standalone corpus words."""
+    parts = tok.split("-")
+    if len(parts) != 2:
+        return True
+    left, right = parts[0].lower(), parts[1].lower()
+    # Single-letter prefix (X-rays, E-flat, a-quarter) or stutter/elongation (N-no, Ah-h, Ye-es, U-u, k-k)
+    if len(left) == 1 or len(right) == 1:
+        return True
+    if len(left) <= 2 and (right.startswith(left) or left.startswith(right) or left == right):
+        return True
+    if len(right) <= 2 and (left.endswith(right) or right == left):
+        return True
+    if len(left) <= 2 and len(right) <= 2 and left[-1] == right[0]:
+        return True
+    if left in HYPHEN_COMPOUND_PREFIXES or right in HYPHEN_COMPOUND_SUFFIXES:
+        return True
+    # Both halves appear independently >=2 times in the book's own vocabulary -> compound, not syllable break
+    if len(left) >= 3 and len(right) >= 3 and corpus_words.get(left, 0) >= 2 and corpus_words.get(right, 0) >= 2:
+        return True
+    return False
+
+
 def _query_llama_hyphens(
     ollama_url: str,
     cleanup_model: str,
@@ -1483,11 +1528,16 @@ def _query_llama_hyphens(
     system_prompt = (
         "You are an expert book copyeditor resolving OCR line-wrap hyphens.\n"
         "For each hyphenated token and its brief context, choose:\n"
-        '- "join": ONLY when the hyphen is clearly an accidental mid-word line-wrap break '
-        '(e.g., "extermi-nation" -> join, "uncon-sciously" -> join, "Gum-midgy" -> join, "hyperspa-ce" -> join).\n'
-        '- "keep": when it is a legitimate compound word, compound modifier, number, or hyphenated proper name '
-        '(e.g., "twenty-four", "pale-yellow", "orchid-thing", "space-black", "Speaker-To-Animals", "Khazad-dûm").\n'
-        'Be CONSERVATIVE: when in doubt (e.g., valid compounds like "bug-proof" or "well-known"), choose "keep".\n'
+        '- "join": ONLY when the hyphen splits ONE single standard closed word across a syllable break '
+        'where at least one half is NOT a standalone English word '
+        '(e.g., "con-tagious" -> join, "thick-ening" -> join, "xeno-phobic" -> join, '
+        '"extermi-nation" -> join, "Gum-midgy" -> join).\n'
+        '- "keep": for ALL compound words, compound adjectives/modifiers, two-word inventions, '
+        'stutters, or hyphenated proper names '
+        '(e.g., "bark-brown", "comic-book", "ship-slippers", "orange-furred", "orchid-thing", '
+        '"Wind-borne", "Finagle-sired", "Speaker-To-Animals", "Khazad-dûm").\n'
+        'Be STRICTLY CONSERVATIVE: if both halves are recognizable words or it is a hyphenated compound '
+        'or modifier, ALWAYS choose "keep".\n'
         "Respond strictly matching the JSON schema."
     )
     if diacritics:
@@ -1525,15 +1575,18 @@ def surgical_hyphen_cleanup(
     use_llm: bool = True,
 ) -> Tuple[List[Dict], Dict[str, int]]:
     """
-    Nearly infallible hyphen cleanup combining book-wide corpus consistency with
-    conservative surgical llama3.1 decisions:
+    Nearly infallible hyphen cleanup combining book-wide corpus consistency,
+    deterministic English compound/stutter guards, and conservative surgical llama3.1 decisions:
       1. Book-corpus auto-join: if `tok.replace('-', '')` already appears unhyphenated
          elsewhere in the book (and is at least as frequent as the hyphenated form), join it.
       2. Book-corpus auto-keep: if `tok` appears hyphenated 2+ times across the book,
          it is almost certainly a real compound/proper noun -> keep it.
-      3. Remaining single-occurrence ambiguous tokens -> conservative batched llama3.1
+      3. Deterministic compound/stutter guard: if `tok` is a stutter (`Ye-es`), known English
+         compound prefix/suffix (`cold-blooded`, `self-conscious`, `two-hundred`), or both
+         halves appear independently >=2 times in the book -> auto-keep.
+      4. Remaining single-occurrence syllable-split candidates -> conservative batched llama3.1
          JSON classification (join vs. keep).
-      4. Hard invariant: replacements ONLY remove the hyphen from matched tokens,
+      5. Hard invariant: replacements ONLY remove the hyphen from matched tokens,
          making dropped periods, dropped quotes, word hallucinations, and LLM chatter
          mathematically impossible.
     """
@@ -1542,17 +1595,21 @@ def surgical_hyphen_cleanup(
         if p["side"] not in ("cover", "back_cover", "illustration") and p.get("clean_text", "").strip()
     ]
     unhyphenated_counts: Counter = Counter()
+    corpus_words: Counter = Counter()
     hyphenated_counts: Counter = Counter()
     hyphenated_lower_counts: Counter = Counter()
     token_contexts: Dict[str, str] = {}
 
     hy_rx = re.compile(r"\b([A-Za-z]+-[a-z]+)\b")
-    word_rx = re.compile(r"\b([A-Za-z]{4,})\b")
+    word_rx = re.compile(r"\b([A-Za-z]{2,})\b")
 
     for p in text_pages:
         txt = p["clean_text"]
         for w in word_rx.findall(txt):
-            unhyphenated_counts[w.lower()] += 1
+            wl = w.lower()
+            corpus_words[wl] += 1
+            if len(wl) >= 4:
+                unhyphenated_counts[wl] += 1
         for m in hy_rx.finditer(txt):
             tok = m.group(1)
             hyphenated_counts[tok] += 1
@@ -1577,12 +1634,15 @@ def surgical_hyphen_cleanup(
         # Rule 2: Hyphenated form repeats across the book (case-insensitively) -> genuine compound/name
         elif total_hy_cnt >= 2:
             stats["corpus_kept"] += 1
-        # Rule 3: Single-occurrence ambiguous word -> ask llama3.1 conservatively
+        # Rule 3: Obvious English compound, stutter, or two standalone book-vocabulary words -> keep
+        elif _is_obvious_compound_or_stutter(tok, corpus_words):
+            stats["corpus_kept"] += 1
+        # Rule 4: Single-occurrence ambiguous syllable-split candidate -> ask llama3.1 conservatively
         else:
             ambiguous.append((tok, token_contexts[tok]))
 
     if use_llm and ollama_url and ambiguous:
-        hy_cache_file = work_dir / f"hyphen_cache_{cleanup_model.replace(':', '_')}.json"
+        hy_cache_file = work_dir / f"hyphen_cache_v2_{cleanup_model.replace(':', '_')}.json"
         hy_cache: Dict[str, str] = json.loads(hy_cache_file.read_text()) if hy_cache_file.exists() else {}
 
         to_query = [(t, c) for t, c in ambiguous if t not in hy_cache]

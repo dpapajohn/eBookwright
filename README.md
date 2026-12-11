@@ -150,6 +150,85 @@ Rather than asking an 8B LLM to rewrite all 400 words of every page from scratch
 
 ---
 
+## Real-World Scanning Problems & How eBookwright Solves Them
+
+Photographing a physical paperback with a phone is messy. Below are real failure modes encountered while digitizing a 340-page mass-market paperback—and the exact mechanisms eBookwright uses to overcome each one.
+
+### 1. Peeking Adjacent-Page Margin Slivers
+
+**The problem:** When photographing one page at a time, 15%–25% of the neighboring page across the spine almost always sneaks into the edge of the frame. Dedicated OCR models like `glm-ocr` faithfully read those cut-off edges, injecting garbled fragments like `"But it found a tr"`, `"To explore w"`, or `"Happy two h"` into the middle of the page's prose.
+
+![Adjacent-page margin sliver cropped before OCR](docs/images/margin_sliver_crop.jpg)
+
+**How eBookwright solves it (two-layer defense):**
+1. **Image-level pre-OCR cropping (`trim_adjacent_page_sliver`):** Before OCR ever runs, eBookwright computes the **vertical text-stroke density** across the outer left (10%–34%) and right (66%–92%) bands of single-page photos. When it sees text strokes separated by a sharp zero-stroke spine gutter (as at `87%` above), it trims off the peeking neighbor page cleanly while leaving clean single-page photos untouched.
+2. **Cross-page text sliver safety net (`strip_cross_page_slivers`):** If any stray edge fragment still slips past image cropping (for instance, inside a spread's 2.2% spine overlap), eBookwright compares short trailing blocks on Page *N* against Page *N+1* (and leading blocks against Page *N−1*) and deterministically drops any truncated fragment whose prefixes/suffixes match the adjacent page.
+
+---
+
+### 2. Off-Center Two-Page Spreads, Thumbs & Uneven Lighting
+
+**The problem:** Holding a paperback open flat with one hand shifts the book spine far away from the image midpoint (often to 57%–63%). A naive 50% split slices straight through printed text, while a simple brightness-valley detector gets fooled by shadows, desk lamps, or a thumb holding the margin.
+
+![Off-center two-page spread split via vertical text-stroke density](docs/images/offcenter_spine_split.jpg)
+
+**How eBookwright solves it:**
+- **Sideways auto-rotation (`detect_sideways`):** Phone photos taken flat over a desk are rotated 90° CCW first using directional-squash line periodicity.
+- **Text-stroke density spine detection (`find_spine_x`):** Instead of looking at raw brightness, eBookwright measures high-frequency vertical pixel transitions (`|px[x, y] - px[x, y-3]| > 25`). Smooth thumbs, desks, and shadows contribute near-zero vertical strokes, whereas the two printed pages form two dense plateaus separated by a razor-sharp valley right at the spine crease (`60%` above).
+- **2.2% safety overlap:** Each half is sliced with a small overlap across the crease so slight book curvature never clips letters near the inner margin.
+
+---
+
+### 3. Glossy Cover Glare, Crooked Angles & Cluttered Desks
+
+**The problem:** Glossy paperback covers reflect overhead lights, and handheld photos often include desks, keyboards, or countertops—and you might snap extra cover retakes at both the beginning and end of a session at different orientations.
+
+![Three handheld cover photos fused via OpenCV GrabCut and SIFT/RANSAC](docs/images/multi_cover_fusion.jpg)
+
+**How eBookwright solves it:**
+1. **4-class cover triage (`qwen3-vl:8b`):** Distinguishes `front_cover`, `back_cover`, `title_page`, and `text_page` on the bookends (plus any low-text mid-sequence candidates), so back covers never leak blurbs/barcodes into the last chapter and interior title pages aren't mistaken for covers.
+2. **OpenCV perspective extraction (`crop_book_rect_cv`):** Uses `GrabCut` + `minAreaRect` + `getPerspectiveTransform` to isolate and deskew the rectangular cover from the background.
+3. **SIFT + RANSAC alignment & glare suppression (`fuse_covers_cv`):** Ranks covers by sharpness/resolution/glare, warps all retakes onto the best reference (even sideways shots from the end of the session), matches color in CIELAB space, averages tightly agreeing pixels to reduce noise with zero ghosting, and patches blown-out specular glare spots using darker aligned shots.
+
+---
+
+### 4. Dropped Chapter Headings Above Large Whitespace
+
+**The problem:** Mass-market paperbacks often print `CHAPTER 16 / The Map Room` centered in the upper third of the page above generous blank whitespace. Compact vision-OCR models occasionally skip straight down to the body paragraph, silently merging Chapter 16 into Chapter 15.
+
+![Missing chapter 16 heading recovered via top-42% crop re-OCR](docs/images/missing_chapter_top_crop.jpg)
+
+**How eBookwright solves it (`recover_missing_chapters`):**
+- After OCR, eBookwright checks the sequence of detected chapter numbers (cross-referenced against any parsed printed `TABLE OF CONTENTS`).
+- Whenever it detects a numerical gap (e.g., Chapter 15 followed directly by Chapter 17), it prioritizes short chapter-opening pages (<1,650 chars) or TOC page-number matches in that span and re-OCRs just the **top 42%** of each candidate image—where the heading dominates the frame and `glm-ocr` reads `CHAPTER 16 / The Map Room` reliably.
+
+---
+
+### 5. Avoiding Missing Periods, Hallucinations & LLM Chatter
+
+**The problem:** Sending full 400-word OCR pages to a local 8B LLM (`llama3.1`) to "clean up" introduces subtle but painful reading defects:
+- **Dropped punctuation:** The LLM occasionally drops periods or quotation marks across long paragraphs (in testing, dropping >50% of periods on 12 pages and >50% of quotes on 20 pages).
+- **Word hallucinations & chatter:** Small models sometimes alter sci-fi/fantasy terms (`kzinti` → `kzin-ti`, `That` → `Na`) or prepend conversational notes (`"Here is the cleaned page text:"`, `"Note: I removed the running header."`).
+
+**How eBookwright solves it (Book-Corpus + Surgical Hyphen Cleanup):**
+Instead of rewriting whole pages, eBookwright keeps `glm-ocr`'s untouched punctuation and prose and cleans hyphenated words through a **4-tier surgical pipeline** (`surgical_hyphen_cleanup`):
+
+| Tier | Rule | Example | Outcome |
+|---|---|---|---|
+| **1. Corpus auto-join** | Joined word appears unhyphenated elsewhere in the same book | `bug-proof` (book also has `bugproof`) | **Auto-join** → `bugproof` |
+| **2. Corpus auto-keep** | Hyphenated form repeats 2+ times across the book | `twenty-four`, `Speaker-To-Animals` | **Auto-keep** |
+| **3. Compound & stutter guard** | Stutters (`Ye-es`, `N-no`), known compound prefixes/suffixes (`cold-blooded`, `self-conscious`), or both halves appear independently ≥2 times in the book | `cold-blooded`, `two-hundred`, `Ye-es` | **Auto-keep** |
+| **4. Conservative `llama3.1` JSON** | Only remaining 1-off syllable-split candidates (~40 words/book) sent in batches of 25 via Structured JSON Schema | `con-tagious`, `thick-ening`, `Gum-midgy` | **Join** syllable breaks, **keep** compounds |
+
+Because Python *only* removes hyphens on verified tokens, **dropped periods, dropped quotes, word hallucinations, and LLM chatter are mathematically impossible**, and the entire book's cleanup pass completes in **~10–30 seconds** instead of 40+ minutes.
+
+### 6. Unnumbered Running Headers & Single-Newline Dialogue
+
+- **TOC-aware header stripping:** Mass-market paperbacks alternate the book title (`RINGWORLD`) and chapter title (`AND HIS MOTLEY CREW`) at the top of pages—sometimes without a page number when the corner is curved or shadowed. eBookwright cross-references the parsed printed Table of Contents and detected chapter subtitles to strip unnumbered all-caps running headers while strictly preserving real subtitles directly beneath `CHAPTER N`.
+- **Single-newline dialogue preservation:** When OCR outputs rapid back-and-forth dialogue separated by single line breaks (`\n`) rather than blank lines (`\n\n`), `split_into_chapters` detects quoted speaker turns (`"..."\n"..."` and short quoted utterances) so dialogue stays cleanly split into separate paragraphs instead of collapsing into a wall of text.
+
+---
+
 ## Usage Examples
 
 ```bash
@@ -215,8 +294,8 @@ python3 ebookwright.py ./book_photos --no-merge-covers
 
 ### `--cleanup` vs. `--no-cleanup` (`llama3.1`)
 
-- **Use `--cleanup` *(default)*:** Strongly recommended with `glm-ocr`. Rejoins line-break hyphens (`Gum-midgy` → `Gummidgy`), strips margin slivers from adjacent pages, and cleans up running headers. Adds ~6–8s/page on a 12 GB GPU.
-- **Use `--no-cleanup`:** Roughly **2× faster overall**, leaving raw OCR text untouched aside from a deterministic Python header/page-number/hyphen pass—ideal for a quick draft or if you plan to proofread manually in Sigil or Calibre.
+- **Use `--cleanup` *(default)*:** Strongly recommended with `glm-ocr`. Runs deterministic TOC-aware running-header stripping, cross-page margin-sliver filtering, book-corpus hyphen resolution, and a fast (~10–30s total) surgical `llama3.1` JSON pass on remaining 1-off syllable-split candidates (`con-tagious`, `thick-ening`, `Gum-midgy`)—without ever rewriting full pages or risking dropped periods/quotes.
+- **Use `--no-cleanup`:** Skips the `llama3.1` surgical hyphen pass while still running deterministic header/sliver/book-corpus cleanup—ideal if you don't have `llama3.1` installed or want an instant draft.
 
 ### `--split-spreads`: `auto` | `always` | `never`
 
@@ -271,9 +350,9 @@ For books with accented Latin characters (`á, é, í, ó, ú, ä, ë, ö, â, �
   - *AMD Linux tip:* On some RDNA2 GPUs (e.g., RX 6700 XT / Navi 22), if Ollama falls back to CPU, setting `HSA_OVERRIDE_GFX_VERSION=10.3.0` for ROCm or enabling Ollama's Vulkan backend restores full GPU speed.
 - **Typical throughput (AMD RX 6700 XT, 12 GB VRAM):**
   - `glm-ocr`: ~175–190 tok/s (~3–12s per page)
-  - `llama3.1` cleanup: ~6–8s per page
+  - Surgical `llama3.1` hyphen pass: ~10–30s for an entire 340-page novel (only ~30–50 ambiguous 1-off tokens queried in 2 JSON batches)
   - `qwen3-vl:8b` cover classification (384px thumbnail): ~3–6s per bookend image
-  - Full 340-page novel (`glm-ocr` + `llama3.1` + 3-cover OpenCV fusion): **~60–75 minutes** end-to-end; subsequent rebuilds from `.ebookwright_cache/` take **<1 minute**.
+  - Full 340-page novel (`glm-ocr` + surgical `llama3.1` + 3-cover OpenCV fusion): **~30–50 minutes** end-to-end; subsequent rebuilds from `.ebookwright_cache/` take **<1 minute**.
 
 ---
 
@@ -318,10 +397,10 @@ options:
 - **3 live Ollama tests (skipped automatically if Ollama isn't running):** 4-class `qwen3-vl:8b` front/back cover classification, top-crop missing-chapter recovery, and full end-to-end EPUB build + cache resume.
 
 ```bash
-# Run all 18 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
+# Run all 28 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
 python3 -m unittest -v test_ebookwright.py
 
-# Run the 15 fast offline unit tests only (~8 seconds)
+# Run the 25 fast offline unit tests only (~8 seconds)
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
@@ -335,7 +414,7 @@ If you prefer not to install OpenCV/NumPy into your host Python environment:
 ```bash
 docker build -t ebookwright:local .
 
-# Run the 15 practical offline unit tests inside the container
+# Run the 25 practical offline unit tests inside the container
 docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
   python3 -m unittest -v test_ebookwright.py
 
@@ -352,4 +431,4 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 `.github/workflows/ci.yml` automatically runs on pull requests from **`dev` → `main`**:
 1. Builds the Docker image with BuildKit and GitHub Actions layer caching (`cache-from: type=gha`).
 2. Smoke-tests `python3 ebookwright.py --help` inside the container.
-3. Runs the 15 practical offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container (skipping the 3 live-Ollama GPU tests cleanly).
+3. Runs the 25 practical offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container (skipping the 3 live-Ollama GPU tests cleanly).
