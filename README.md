@@ -140,7 +140,17 @@ Book Photos ──▶ 1. Prep & Split ──▶ 2. Read Text (OCR) ──▶ 3. 
 
 ## Quick Start (Step-by-Step Setup)
 
-Ready to digitize a book? Follow these five steps.
+### One-Command Linux Setup (Idempotent)
+On Linux, you can set up everything automatically with [`setup_local.sh`](setup_local.sh)—it creates a `.venv`, installs Python packages, installs/verifies Ollama, pulls the required models, and safely skips anything already installed so it can be re-run anytime:
+
+```bash
+git clone https://github.com/dpapajohn/eBookwright.git
+cd eBookwright
+./setup_local.sh                  # Core setup (venv + Pillow/NumPy/OpenCV + Ollama + core models)
+./setup_local.sh --with-ai-cover  # Optional: also install sd-cli (Vulkan) + FLUX.2-Klein-4B (~6.7 GB)
+```
+
+*(Prefer manual setup or running on macOS/Windows? Follow the five steps below.)*
 
 ### 1. Install Ollama and Download the Local AI Models
 Install [Ollama](https://ollama.com/download) for your operating system (macOS, Windows, or Linux) and make sure it is running. Then open a terminal and download the models eBookwright uses:

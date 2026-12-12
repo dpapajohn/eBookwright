@@ -470,11 +470,12 @@ DEFAULT_SD_MODELS_DIR = Path.home() / ".local" / "share" / "ebookwright" / "mode
 
 COVER_AI_RESTORE_PROMPT = (
     "Subtle, faithful conservation cleanup of this photographed vintage paperback book cover: "
-    "repair physical surface wear such as scuffs, torn sticker damage, creases, and dust specks, "
-    "and gently clean up camera grain. Preserve the authentic muted vintage color palette, "
-    "natural tones, warm lettering, and soft contrast of the original print—do not oversaturate "
-    "colors, do not crush shadows to pure black, and keep the exact original artwork, layout, "
-    "and every single letter of text unchanged."
+    "repair physical surface wear such as scuffs, torn sticker damage, creases, dust specks, "
+    "and flatten any vertical spine-hinge crease or curved spine edge along the left border so "
+    "the cover lies completely flat, while gently cleaning up camera grain. Preserve the authentic "
+    "muted vintage color palette, natural tones, warm lettering, and soft contrast of the original "
+    "print—do not oversaturate colors, do not crush shadows to pure black, and keep the exact "
+    "original artwork, layout, and every single letter of text unchanged."
 )
 
 
