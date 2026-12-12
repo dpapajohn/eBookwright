@@ -565,6 +565,71 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
         # All 4 trapezoid corners recovered within 2 px (minAreaRect would be off by >20 px!)
         self.assertLess(float(err.max()), 2.0)
 
+    @unittest.skipUnless(ebookwright.HAS_CV2, "Requires OpenCV + NumPy")
+    def test_enhance_cover_restore_and_ai_fallback(self):
+        import base64
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cover_paths = [TEST_DATA_DIR / COVER_PORTRAIT]
+            raw_out = Path(tmp) / "raw.jpg"
+            restored_out = Path(tmp) / "restored.jpg"
+            ai_out = Path(tmp) / "ai.jpg"
+            ai_fb_out = Path(tmp) / "ai_fb.jpg"
+
+            # 1) Default must be OFF (enhance_cover="none")
+            _, info_raw = ebookwright.build_best_cover(cover_paths, raw_out, merge_covers=False)
+            self.assertEqual(info_raw["enhanced"], "none")
+
+            # 2) Deterministic OpenCV 'restore' preserves dimensions & boosts contrast/vibrancy
+            _, info_res = ebookwright.build_best_cover(
+                cover_paths, restored_out, merge_covers=False, enhance_cover="restore"
+            )
+            self.assertEqual(info_res["enhanced"], "restore")
+            raw_bgr = cv2.imread(str(raw_out))
+            res_bgr = cv2.imread(str(restored_out))
+            self.assertEqual(raw_bgr.shape, res_bgr.shape)
+            raw_l = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+            res_l = cv2.cvtColor(res_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+            self.assertGreater(float(res_l.std()), float(raw_l.std()))
+
+            # 3) 'ai' mode parses Ollama /api/generate base64 image response cleanly
+            ok_enc, buf = cv2.imencode(".jpg", res_bgr)
+            self.assertTrue(ok_enc)
+            fake_resp_bytes = json.dumps({"image": base64.b64encode(buf.tobytes()).decode("utf-8")}).encode("utf-8")
+
+            class _FakeResp:
+                def __enter__(self_inner):
+                    return self_inner
+                def __exit__(self_inner, *a):
+                    return False
+                def read(self_inner):
+                    return fake_resp_bytes
+
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                _, info_ai = ebookwright.build_best_cover(
+                    cover_paths,
+                    ai_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    ollama_url="http://localhost:11434",
+                )
+            self.assertEqual(info_ai["enhanced"], "ai")
+            self.assertTrue(ai_out.exists())
+
+            # 4) 'ai' mode falls back safely to OpenCV 'restore' if Ollama errors out
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("model not pulled")):
+                _, info_fb = ebookwright.build_best_cover(
+                    cover_paths,
+                    ai_fb_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    ollama_url="http://localhost:11434",
+                )
+            self.assertEqual(info_fb["enhanced"], "restore_fallback")
+            self.assertTrue(ai_fb_out.exists())
+
 
 @unittest.skipUnless(pics_available() and ollama_available(), "Requires test_data photos and live Ollama server")
 class TestQwenCoverDetection(unittest.TestCase):

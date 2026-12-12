@@ -425,10 +425,115 @@ def score_cover_cv(bgr: "np.ndarray") -> float:
     return (area_mp ** 1.1) * (max(1.0, sharp) ** 0.5) * portrait_bonus * max(0.25, 1.0 - glare_frac * 4.0)
 
 
+def enhance_cover_cv(bgr: "np.ndarray") -> "np.ndarray":
+    """
+    Deterministic local vintage-paperback cover restoration (OpenCV + NumPy).
+    Revives faded contrast, blacks, ink vibrancy, and typography sharpness while
+    removing paper/sensor grain—without ever altering original lettering or artwork.
+    """
+    clean = cv2.fastNlMeansDenoisingColored(
+        bgr, None, h=4, hColor=4, templateWindowSize=7, searchWindowSize=21
+    )
+
+    lab = cv2.cvtColor(clean, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    # Gently recover faded black point & white point without crushing shadows
+    p_lo, p_hi = np.percentile(l_ch, [1.5, 99.2])
+    if p_hi - p_lo > 40.0:
+        l_stretched = np.clip((l_ch - p_lo) / (p_hi - p_lo) * 242.0 + 6.0, 0.0, 255.0)
+        l_ch = 0.65 * l_stretched + 0.35 * l_ch
+
+    # Subtle local micro-contrast via CLAHE on luminance
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    l_clahe = clahe.apply(l_ch.astype(np.uint8)).astype(np.float32)
+    l_ch = np.clip(0.55 * l_clahe + 0.45 * l_ch, 0.0, 255.0)
+
+    # Natural ink vibrance boost in CIELAB chroma channels
+    a_ch = np.clip((a_ch - 128.0) * 1.18 + 128.0, 0.0, 255.0)
+    b_ch = np.clip((b_ch - 128.0) * 1.15 + 128.0, 0.0, 255.0)
+
+    restored = cv2.cvtColor(
+        np.stack([l_ch, a_ch, b_ch], axis=-1).astype(np.uint8), cv2.COLOR_LAB2BGR
+    )
+
+    # Crisp unsharp mask for cover lettering and fine illustration lines
+    blur = cv2.GaussianBlur(restored, (0, 0), sigmaX=1.4)
+    return cv2.addWeighted(restored, 1.38, blur, -0.38, 0)
+
+
+def enhance_cover_ollama_ai(
+    bgr: "np.ndarray",
+    ollama_url: str,
+    model: str = "x/flux2-klein:4b",
+) -> Tuple["np.ndarray", bool]:
+    """
+    Experimental local generative AI cover restoration via an Ollama image-editing model
+    (e.g., x/flux2-klein:4b). Falls back safely to deterministic `enhance_cover_cv` if the
+    model is not installed, returns no image, or fails aspect-ratio sanity checks.
+    Returns (restored_bgr, used_ai_bool).
+    """
+    h, w = bgr.shape[:2]
+    # Keep dimensions divisible by 16 and capped around 1024px for local VRAM safety
+    scale = min(1.0, 1024.0 / max(h, w))
+    req_w = max(256, int(round(w * scale / 16.0)) * 16)
+    req_h = max(256, int(round(h * scale / 16.0)) * 16)
+    resized = cv2.resize(bgr, (req_w, req_h), interpolation=cv2.INTER_AREA)
+    ok_enc, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 94])
+    if not ok_enc:
+        return enhance_cover_cv(bgr), False
+
+    b64_in = base64.b64encode(buf.tobytes()).decode("utf-8")
+    prompt = (
+        "Restore this photographed vintage paperback book cover so it looks like a crisp, "
+        "newly printed cover: revive faded blacks and colors, remove scuffs, creases, sticker "
+        "damage, and dust specks, while strictly preserving the exact original illustration, "
+        "layout, colors, and every single word and letter of text verbatim."
+    )
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "images": [b64_in],
+        "width": req_w,
+        "height": req_h,
+        "stream": False,
+    }
+    url = ollama_url.rstrip("/") + "/api/generate"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        b64_out = data.get("image") or (data.get("images")[0] if data.get("images") else None)
+        if not b64_out or not isinstance(b64_out, str):
+            return enhance_cover_cv(bgr), False
+        raw_bytes = base64.b64decode(b64_out)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if decoded is None or decoded.shape[0] < 200 or decoded.shape[1] < 200:
+            return enhance_cover_cv(bgr), False
+        # Verify aspect ratio wasn't distorted wildly
+        in_ar = w / max(1, h)
+        out_ar = decoded.shape[1] / max(1, decoded.shape[0])
+        if abs(in_ar - out_ar) / max(in_ar, 1e-4) > 0.20:
+            return enhance_cover_cv(bgr), False
+        if decoded.shape[:2] != (h, w):
+            decoded = cv2.resize(decoded, (w, h), interpolation=cv2.INTER_LANCZOS4)
+        return decoded, True
+    except Exception:
+        return enhance_cover_cv(bgr), False
+
+
 def build_best_cover(
     cover_paths: List[Path],
     out_path: Path,
     merge_covers: bool = True,
+    enhance_cover: str = "none",
+    ollama_url: Optional[str] = None,
+    cover_ai_model: str = "x/flux2-klein:4b",
 ) -> Tuple[Optional[Path], Dict]:
     """
     Generate the cleanest cover JPEG from one or more photographed front covers.
@@ -580,12 +685,25 @@ def build_best_cover(
         fused = ref
         method = "opencv_single"
 
+    enhanced_used = "none"
+    if enhance_cover == "restore":
+        fused = enhance_cover_cv(fused)
+        enhanced_used = "restore"
+    elif enhance_cover == "ai":
+        if ollama_url:
+            fused, used_ai = enhance_cover_ollama_ai(fused, ollama_url, model=cover_ai_model)
+            enhanced_used = "ai" if used_ai else "restore_fallback"
+        else:
+            fused = enhance_cover_cv(fused)
+            enhanced_used = "restore_fallback"
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), fused, [cv2.IMWRITE_JPEG_QUALITY, 92])
     return out_path, {
         "count": len(cover_paths),
         "merged": len(aligned_list),
         "method": method,
+        "enhanced": enhanced_used,
         "ref": cover_paths[ref_idx].name,
         "sources": aligned_sources,
         "size": (int(fused.shape[1]), int(fused.shape[0])),
@@ -2423,6 +2541,22 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Align & fuse multiple front-cover photos via OpenCV+NumPy to reduce glare/noise (default: --merge-covers).",
     )
+    p.add_argument(
+        "--enhance-cover",
+        choices=["none", "restore", "ai"],
+        default="none",
+        help=(
+            "Optional post-processing to revive faded paperback covers (default: none). "
+            "'restore' runs fast deterministic OpenCV color/contrast/sharpness restoration "
+            "(zero hallucinations); 'ai' calls an experimental local Ollama image-edit model "
+            "(falls back to 'restore' if unavailable)."
+        ),
+    )
+    p.add_argument(
+        "--cover-ai-model",
+        default="x/flux2-klein:4b",
+        help="Local Ollama image-editing model used with --enhance-cover ai (default: x/flux2-klein:4b).",
+    )
     p.add_argument("-o", "--output", type=Path, default=None, help="Output .epub path.")
     p.add_argument("--work-dir", type=Path, default=None, help="Cache directory for prepared images & OCR JSON.")
     p.add_argument(
@@ -2526,10 +2660,20 @@ def main() -> None:
             front_cover_paths,
             work_dir / "cover.jpg",
             merge_covers=args.merge_covers,
+            enhance_cover=args.enhance_cover,
+            ollama_url=args.ollama_url,
+            cover_ai_model=args.cover_ai_model,
         )
+        enh_note = f", enhance={cinfo['enhanced']}" if cinfo.get("enhanced", "none") != "none" else ""
+        if cinfo.get("enhanced") == "restore_fallback":
+            print(
+                f"  Note: Ollama AI cover model '{args.cover_ai_model}' unavailable or returned no image; "
+                "used deterministic OpenCV 'restore' fallback.",
+                flush=True,
+            )
         print(
             f"  Cover built via {cinfo['method']}: merged {cinfo['merged']}/{cinfo['count']} photo(s) "
-            f"(ref={cinfo['ref']}, size={cinfo.get('size')})",
+            f"(ref={cinfo['ref']}, size={cinfo.get('size')}{enh_note})",
             flush=True,
         )
 

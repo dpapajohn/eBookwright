@@ -42,6 +42,13 @@ Even a slight phone tilt turns a rectangular book into a trapezoid (narrower at 
 
 ![Before and after cover perspective correction: rigid rectangle vs. 4-edge trapezoid fit](docs/images/cover_perspective_comparison.jpg)
 
+#### Optional Cover Restoration (`--enhance-cover`, off by default)
+Old mass-market paperbacks often look faded, grainy, or washed out even after glare removal. If you want a fresher look, eBookwright offers an opt-in `--enhance-cover` flag (defaulting to `none` so your original cover stays untouched unless you ask for it):
+- **`--enhance-cover restore` *(recommended)*:** Runs a fast, 100% local OpenCV color/contrast/sharpness restoration—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**.
+- **`--enhance-cover ai` *(experimental)*:** Sends the rectified cover to a local Ollama image-editing model (default `x/flux2-klein:4b`, ~5.7 GB download) to attempt generative scuff/damage repair, falling back cleanly to `restore` if the model isn't installed. *(Because generative models can occasionally alter fine print or vintage artwork, `none` is the default and `restore` is the zero-hallucination choice.)*
+
+![Before and after OpenCV vintage paperback cover restoration](docs/images/cover_enhance_comparison.jpg)
+
 ---
 
 ### 4. Missing Chapter Headings Above Blank Space
@@ -71,7 +78,7 @@ A common pitfall when using local AI to "clean up" scanned pages is asking a lan
 
 ## How We Test It (With Visual Examples)
 
-eBookwright ships with **29 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **26 fast offline tests** automatically inside Docker so fixes stay fixed.
+eBookwright ships with **30 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **27 fast offline tests** automatically inside Docker so fixes stay fixed.
 
 ### Visual Test Examples
 
@@ -203,6 +210,12 @@ python3 ebookwright.py ./book_photos --ocr-model qwen3-vl:8b
 
 # 4. Use only the single sharpest cover photo without merging multiple covers
 python3 ebookwright.py ./book_photos --no-merge-covers
+
+# 5. Revive a faded paperback cover with local OpenCV restoration (off by default)
+python3 ebookwright.py ./book_photos --enhance-cover restore
+
+# 6. Experimental local AI cover restoration via Ollama (requires `ollama pull x/flux2-klein:4b`)
+python3 ebookwright.py ./book_photos --enhance-cover ai
 ```
 
 ### Books with Accents & Fantasy Languages (Tolkien, Elvish, Multilingual)
@@ -259,6 +272,12 @@ options:
   --cover-detector MODE Cover/back-cover classifier: 'qwen3-vl:8b' (default, auto-fallback) or 'heuristic'.
   --merge-covers, --no-merge-covers
                         Align & fuse multiple front-cover photos via OpenCV+NumPy (default: --merge-covers).
+  --enhance-cover {none,restore,ai}
+                        Optional restoration for faded covers (default: none). 'restore' runs fast OpenCV
+                        color/contrast/sharpness restoration; 'ai' calls a local Ollama image-edit model
+                        (falls back to 'restore' if unavailable).
+  --cover-ai-model MODEL
+                        Local Ollama image-editing model for --enhance-cover ai (default: x/flux2-klein:4b).
   -o, --output PATH     Output .epub file path.
   --work-dir PATH       Cache directory for prepared images & OCR JSON (default: <input_dir>/.ebookwright_cache).
   --max-image-size INT  Max pixel dimension before OCR (default: 1800; try 2400 for diacritics/tiny print).
@@ -274,10 +293,10 @@ options:
 
 ### Run Unit Tests Locally
 ```bash
-# Run all 29 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
+# Run all 30 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
 python3 -m unittest -v test_ebookwright.py
 
-# Run the 26 fast offline unit tests only (~8 seconds, CPU-only)
+# Run the 27 fast offline unit tests only (~10 seconds, CPU-only)
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
@@ -287,7 +306,7 @@ If you prefer not to install OpenCV/NumPy into your host Python environment:
 ```bash
 docker build -t ebookwright:local .
 
-# Run the 26 practical offline unit tests inside the container
+# Run the 27 practical offline unit tests inside the container
 docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
   python3 -m unittest -v test_ebookwright.py
 
@@ -304,6 +323,6 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 `.github/workflows/ci.yml` automatically runs on pull requests from **`dev` → `main`**:
 1. Builds the Docker image.
 2. Smoke-tests `python3 ebookwright.py --help` inside the container.
-3. Runs the 26 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
+3. Runs the 27 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
 
 </details>
