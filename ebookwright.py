@@ -479,9 +479,133 @@ COVER_AI_RESTORE_PROMPT = (
 )
 
 
+def detect_hardware_profile() -> Tuple[str, str]:
+    """
+    Auto-detect whether this machine has a capable GPU (>=6 GB VRAM or Apple Silicon)
+    or should use the lightweight 16 GB RAM CPU-only profile.
+    Returns (profile, reason) where profile is 'gpu' or 'cpu'.
+    """
+    import platform
+
+    # 1) Apple Silicon unified memory
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        return "gpu", "Apple Silicon GPU"
+
+    # 2) NVIDIA GPU via nvidia-smi (>= 6 GB VRAM)
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                line = out.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in line.split(",")]
+                vram_mb = int(float(parts[1])) if len(parts) >= 2 else 0
+                if vram_mb >= 5800:
+                    return "gpu", f"{parts[0]} ({vram_mb // 1024} GB VRAM)"
+        except Exception:
+            pass
+
+    # 3) Linux AMD / discrete GPU via sysfs VRAM (>= 6 GB) or vulkaninfo discrete GPU
+    for vram_file in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
+        try:
+            vram_gb = int(vram_file.read_text().strip()) / (1024 ** 3)
+            if vram_gb >= 5.5:
+                return "gpu", f"Discrete GPU ({vram_gb:.0f} GB VRAM)"
+        except Exception:
+            pass
+
+    if shutil.which("vulkaninfo"):
+        try:
+            out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in out.stdout:
+                m = re.search(r"deviceName\s*=\s*(.+)", out.stdout)
+                name = m.group(1).strip() if m else "Discrete Vulkan GPU"
+                return "gpu", name
+        except Exception:
+            pass
+
+    # 4) Fallback: CPU-only profile (report system RAM if readable)
+    ram_gb = 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gb = int(line.split()[1]) / (1024 * 1024)
+                break
+    except Exception:
+        pass
+    ram_note = f" ({ram_gb:.0f} GB RAM)" if ram_gb > 0 else ""
+    return "cpu", f"CPU-only{ram_note}"
+
+
+def _list_ollama_models(ollama_url: Optional[str]) -> Set[str]:
+    """Return set of installed Ollama model names (both full and base without :latest)."""
+    if not ollama_url:
+        return set()
+    try:
+        url = ollama_url.rstrip("/") + "/api/tags"
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        names: Set[str] = set()
+        for m in data.get("models", []):
+            n = str(m.get("name", "")).strip()
+            if n:
+                names.add(n)
+                if n.endswith(":latest"):
+                    names.add(n[:-7])
+        return names
+    except Exception:
+        return set()
+
+
+def resolve_profile_defaults(
+    requested_profile: str,
+    cleanup_model: Optional[str],
+    cover_detector: Optional[str],
+    ollama_url: Optional[str] = None,
+) -> Tuple[str, str, str, str]:
+    """
+    Resolve hardware profile ('gpu' vs 'cpu') and apply appropriate default models
+    with automatic fallback if a heavier GPU model is not installed.
+    Returns (active_profile, profile_reason, resolved_cleanup_model, resolved_cover_detector).
+    """
+    if requested_profile == "auto":
+        active_profile, reason = detect_hardware_profile()
+    else:
+        active_profile = requested_profile
+        reason = f"explicit --profile {requested_profile}"
+
+    installed = _list_ollama_models(ollama_url)
+
+    if cleanup_model:
+        resolved_cleanup = cleanup_model
+    elif active_profile == "cpu":
+        resolved_cleanup = "llama3.2"
+    else:
+        # On GPU prefer llama3.1, but fall back gracefully to llama3.2 if only llama3.2 is pulled
+        if installed and "llama3.1" not in installed and "llama3.2" in installed:
+            resolved_cleanup = "llama3.2"
+        else:
+            resolved_cleanup = "llama3.1"
+
+    if cover_detector:
+        resolved_cover = cover_detector
+    elif active_profile == "cpu":
+        resolved_cover = "heuristic"
+    else:
+        if installed and "qwen3-vl:8b" not in installed:
+            resolved_cover = "heuristic"
+        else:
+            resolved_cover = "qwen3-vl:8b"
+
+    return active_profile, reason, resolved_cleanup, resolved_cover
+
+
 def _find_sdcpp_setup(
     sd_cli: Optional[Path] = None,
     sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
 ) -> Optional[Tuple[Path, Path, Path, Path]]:
     """
     Locate local `sd-cli` (stable-diffusion.cpp) and FLUX.2-Klein-4B weights
@@ -510,7 +634,12 @@ def _find_sdcpp_setup(
                 return matches[0]
         return None
 
-    diff_m = _pick(["flux-2-klein-4b-Q8_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"])
+    diff_pats = (
+        ["flux-2-klein-4b-Q4_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"]
+        if prefer_q4
+        else ["flux-2-klein-4b-Q8_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"]
+    )
+    diff_m = _pick(diff_pats)
     vae_m = _pick(["flux2-vae.safetensors", "flux2_ae.safetensors", "*flux2*vae*.safetensors"])
     llm_m = _pick(["Qwen3-4B-Q4_K_M.gguf", "Qwen3-4B*.gguf", "qwen_3_4b*.safetensors"])
     if not (diff_m and vae_m and llm_m):
@@ -522,14 +651,15 @@ def enhance_cover_sdcpp_ai(
     bgr: "np.ndarray",
     sd_cli: Optional[Path] = None,
     sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
 ) -> Tuple["np.ndarray", bool]:
     """
     100% local generative AI cover restoration via `stable-diffusion.cpp` (`sd-cli`)
-    running FLUX.2-Klein-4B (4-step reference image editing via Vulkan/ROCm/CUDA/Metal).
+    running FLUX.2-Klein-4B (4-step reference image editing via Vulkan/ROCm/CUDA/Metal/CPU).
     Runs natively on Linux AMD GPUs as well as NVIDIA/Apple/CPU without MLX.
     Returns (restored_bgr, used_ai_bool).
     """
-    setup = _find_sdcpp_setup(sd_cli=sd_cli, sd_models_dir=sd_models_dir)
+    setup = _find_sdcpp_setup(sd_cli=sd_cli, sd_models_dir=sd_models_dir, prefer_q4=prefer_q4)
     if not setup:
         return bgr, False
     cli_path, diff_m, vae_m, llm_m = setup
@@ -649,6 +779,7 @@ def build_best_cover(
     cover_ai_model: str = "x/flux2-klein:4b",
     sd_cli: Optional[Path] = None,
     sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
 ) -> Tuple[Optional[Path], Dict]:
     """
     Generate the cleanest cover JPEG from one or more photographed front covers.
@@ -805,7 +936,9 @@ def build_best_cover(
         fused = enhance_cover_cv(fused)
         enhanced_used = "restore"
     elif enhance_cover in ("ai", "ai+restore"):
-        fused_sd, used_sd = enhance_cover_sdcpp_ai(fused, sd_cli=sd_cli, sd_models_dir=sd_models_dir)
+        fused_sd, used_sd = enhance_cover_sdcpp_ai(
+            fused, sd_cli=sd_cli, sd_models_dir=sd_models_dir, prefer_q4=prefer_q4
+        )
         if used_sd:
             fused = fused_sd
             enhanced_used = "ai_sdcpp"
@@ -2633,9 +2766,18 @@ def parse_args() -> argparse.Namespace:
         help="Run a post-OCR cleanup pass with llama3.1 (default: --cleanup). Use --no-cleanup to skip.",
     )
     p.add_argument(
+        "--profile",
+        choices=["auto", "gpu", "cpu"],
+        default="auto",
+        help=(
+            "Hardware compute profile (default: auto). 'gpu' uses llama3.1 + qwen3-vl:8b + Q8_0 FLUX.2; "
+            "'cpu' uses lighter 16 GB RAM CPU-safe defaults (llama3.2 + heuristic cover detection + Q4_0 FLUX.2)."
+        ),
+    )
+    p.add_argument(
         "--cleanup-model",
-        default="llama3.1",
-        help="Ollama text model for cleanup and metadata inference (default: llama3.1).",
+        default=None,
+        help="Ollama text model for cleanup and metadata inference (default: llama3.1 on gpu, llama3.2 on cpu).",
     )
     p.add_argument(
         "--split-spreads",
@@ -2655,8 +2797,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-cover", action="store_true", help="Do not embed a cover image.")
     p.add_argument(
         "--cover-detector",
-        default="qwen3-vl:8b",
-        help="Cover/back-cover classifier: 'qwen3-vl:8b' (default, auto-fallback) or 'heuristic'.",
+        default=None,
+        help="Cover/back-cover classifier: 'qwen3-vl:8b' (default on gpu, auto-fallback) or 'heuristic' (default on cpu).",
     )
     p.add_argument(
         "--merge-covers",
@@ -2716,6 +2858,20 @@ def main() -> None:
     input_dir = args.input_dir.resolve()
     if not input_dir.is_dir():
         sys.exit(f"Error: {input_dir} is not a directory.")
+
+    active_profile, profile_reason, resolved_cleanup, resolved_cover = resolve_profile_defaults(
+        requested_profile=args.profile,
+        cleanup_model=args.cleanup_model,
+        cover_detector=args.cover_detector,
+        ollama_url=args.ollama_url,
+    )
+    args.cleanup_model = resolved_cleanup
+    args.cover_detector = resolved_cover
+    print(
+        f"Hardware profile: {active_profile.upper()} ({profile_reason}) -> "
+        f"ocr={args.ocr_model}, cleanup={args.cleanup_model}, cover_detector={args.cover_detector}",
+        flush=True,
+    )
 
     work_dir = (args.work_dir or (input_dir / ".ebookwright_cache")).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2801,6 +2957,7 @@ def main() -> None:
             cover_ai_model=args.cover_ai_model,
             sd_cli=args.sd_cli,
             sd_models_dir=args.sd_models_dir,
+            prefer_q4=(active_profile == "cpu"),
         )
         enh_note = f", enhance={cinfo['enhanced']}" if cinfo.get("enhanced", "none") != "none" else ""
         if cinfo.get("enhanced") == "restore_fallback":

@@ -680,6 +680,57 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
             self.assertEqual(info_fb["enhanced"], "restore_fallback")
             self.assertTrue(ai_fb_out.exists())
 
+    def test_resolve_profile_defaults_cpu_gpu_and_fallbacks(self):
+        # 1) CPU profile selects lightweight 16 GB RAM defaults (llama3.2 + heuristic)
+        prof, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+            requested_profile="cpu", cleanup_model=None, cover_detector=None, ollama_url=None
+        )
+        self.assertEqual(prof, "cpu")
+        self.assertEqual(clean_m, "llama3.2")
+        self.assertEqual(cov_m, "heuristic")
+
+        # 2) GPU profile with all models present selects llama3.1 + qwen3-vl:8b
+        with mock.patch.object(ebookwright, "_list_ollama_models", return_value={"glm-ocr", "llama3.1", "qwen3-vl:8b"}):
+            prof, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+                requested_profile="gpu", cleanup_model=None, cover_detector=None, ollama_url="http://localhost:11434"
+            )
+        self.assertEqual(prof, "gpu")
+        self.assertEqual(clean_m, "llama3.1")
+        self.assertEqual(cov_m, "qwen3-vl:8b")
+
+        # 3) GPU profile gracefully falls back to llama3.2 + heuristic if heavier models aren't pulled
+        with mock.patch.object(ebookwright, "_list_ollama_models", return_value={"glm-ocr", "llama3.2"}):
+            _, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+                requested_profile="gpu", cleanup_model=None, cover_detector=None, ollama_url="http://localhost:11434"
+            )
+        self.assertEqual(clean_m, "llama3.2")
+        self.assertEqual(cov_m, "heuristic")
+
+        # 4) Explicit user overrides always win
+        _, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+            requested_profile="cpu", cleanup_model="llama3.1", cover_detector="qwen3-vl:8b", ollama_url=None
+        )
+        self.assertEqual(clean_m, "llama3.1")
+        self.assertEqual(cov_m, "qwen3-vl:8b")
+
+        # 5) _find_sdcpp_setup prefers Q4_0 on CPU profile and Q8_0 on GPU profile
+        with tempfile.TemporaryDirectory() as tmp:
+            sd_dir = Path(tmp) / "sd"
+            m_dir = Path(tmp) / "m"
+            sd_dir.mkdir()
+            m_dir.mkdir()
+            cli = sd_dir / "sd-cli"
+            cli.write_text("#!/bin/sh\n")
+            (m_dir / "flux-2-klein-4b-Q8_0.gguf").write_bytes(b"q8")
+            (m_dir / "flux-2-klein-4b-Q4_0.gguf").write_bytes(b"q4")
+            (m_dir / "flux2-vae.safetensors").write_bytes(b"vae")
+            (m_dir / "Qwen3-4B-Q4_K_M.gguf").write_bytes(b"llm")
+
+            res_gpu = ebookwright._find_sdcpp_setup(sd_cli=cli, sd_models_dir=m_dir, prefer_q4=False)
+            res_cpu = ebookwright._find_sdcpp_setup(sd_cli=cli, sd_models_dir=m_dir, prefer_q4=True)
+            self.assertEqual(res_gpu[1].name, "flux-2-klein-4b-Q8_0.gguf")
+            self.assertEqual(res_cpu[1].name, "flux-2-klein-4b-Q4_0.gguf")
+
 
 @unittest.skipUnless(pics_available() and ollama_available(), "Requires test_data photos and live Ollama server")
 class TestQwenCoverDetection(unittest.TestCase):

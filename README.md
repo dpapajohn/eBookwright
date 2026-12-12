@@ -79,7 +79,7 @@ A common pitfall when using local AI to "clean up" scanned pages is asking a lan
 
 ## How We Test It (With Visual Examples)
 
-eBookwright ships with **30 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **27 fast offline tests** automatically inside Docker so fixes stay fixed.
+eBookwright ships with **31 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **28 fast offline tests** automatically inside Docker so fixes stay fixed.
 
 ### Visual Test Examples
 
@@ -141,13 +141,14 @@ Book Photos ──▶ 1. Prep & Split ──▶ 2. Read Text (OCR) ──▶ 3. 
 ## Quick Start (Step-by-Step Setup)
 
 ### One-Command Linux Setup (Idempotent)
-On Linux, you can set up everything automatically with [`setup_local.sh`](setup_local.sh)—it creates a `.venv`, installs Python packages, installs/verifies Ollama, pulls the required models, and safely skips anything already installed so it can be re-run anytime:
+On Linux, you can set up everything automatically with [`setup_local.sh`](setup_local.sh)—it auto-detects whether you have a discrete GPU or a **16 GB RAM CPU-only** machine, creates a `.venv`, installs Python packages, installs/verifies Ollama, pulls the right models for your hardware, and safely skips anything already installed so it can be re-run anytime:
 
 ```bash
 git clone https://github.com/dpapajohn/eBookwright.git
 cd eBookwright
-./setup_local.sh                  # Core setup (venv + Pillow/NumPy/OpenCV + Ollama + core models)
-./setup_local.sh --with-ai-cover  # Optional: also install sd-cli (Vulkan) + FLUX.2-Klein-4B (~6.7 GB)
+./setup_local.sh                  # Auto-detects GPU vs 16 GB CPU-only + pulls matching models
+./setup_local.sh --profile cpu    # Force lightweight 16 GB RAM CPU-only setup (glm-ocr + llama3.2)
+./setup_local.sh --with-ai-cover  # Optional: also install sd-cli + FLUX.2-Klein-4B (Q8_0 on GPU, Q4_0 on CPU)
 ```
 
 *(Prefer manual setup or running on macOS/Windows? Follow the five steps below.)*
@@ -285,6 +286,7 @@ python3 ebookwright.py ./book_photos --enhance-cover ai
 | **Italics (`*word*`)** | Plain text only | Partially preserved on clear single pages |
 | **Best for** | **Whole-book digitization** | Short works where italics matter most |
 
+- **No GPU? (16 GB RAM CPU-only fallback):** eBookwright auto-detects CPU-only machines (`--profile auto`, or force with `--profile cpu`) and automatically switches to lightweight defaults—`glm-ocr` (0.9B) + `llama3.2` (3B, ~2 GB) + offline cover detection (0 GB) + `Q4_0` FLUX.2 (~2.5 GB) if `--enhance-cover ai` is used. Slower than a GPU, but runs reliably inside 16 GB RAM without out-of-memory crashes.
 - **GPU strongly recommended:** Ollama runs automatically on NVIDIA (CUDA), Apple Silicon (Metal), and AMD (ROCm / Vulkan). On some Linux AMD RDNA2 cards (e.g., RX 6700 XT), setting `HSA_OVERRIDE_GFX_VERSION=10.3.0` for ROCm or enabling Ollama's Vulkan backend restores full GPU speed.
 - **Typical throughput (AMD RX 6700 XT, 12 GB VRAM):** `glm-ocr` ~180 tok/s; surgical `llama3.1` hyphen pass ~10–30s for a whole novel; cached rebuilds **<1 minute**.
 
@@ -298,6 +300,9 @@ positional arguments:
   input_dir             Directory containing photographed book pages (sorted by filename).
 
 options:
+  --profile {auto,gpu,cpu}
+                        Hardware compute profile (default: auto). 'gpu' uses llama3.1 + qwen3-vl:8b + Q8_0 FLUX.2;
+                        'cpu' uses 16 GB RAM CPU-safe defaults (llama3.2 + heuristic cover detection + Q4_0 FLUX.2).
   --ocr-model {glm-ocr,qwen3-vl:8b}
                         Local Ollama vision model for OCR (default: glm-ocr).
   --cleanup, --no-cleanup
@@ -337,10 +342,10 @@ options:
 
 ### Run Unit Tests Locally
 ```bash
-# Run all 30 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
+# Run all 31 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
 python3 -m unittest -v test_ebookwright.py
 
-# Run the 27 fast offline unit tests only (~10 seconds, CPU-only)
+# Run the 28 fast offline unit tests only (~10 seconds, CPU-only)
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
@@ -350,7 +355,7 @@ If you prefer not to install OpenCV/NumPy into your host Python environment:
 ```bash
 docker build -t ebookwright:local .
 
-# Run the 27 practical offline unit tests inside the container
+# Run the 28 practical offline unit tests inside the container
 docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
   python3 -m unittest -v test_ebookwright.py
 
@@ -367,6 +372,6 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 `.github/workflows/ci.yml` automatically runs on pull requests from **`dev` → `main`**:
 1. Builds the Docker image.
 2. Smoke-tests `python3 ebookwright.py --help` inside the container.
-3. Runs the 27 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
+3. Runs the 28 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
 
 </details>
