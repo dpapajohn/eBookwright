@@ -469,10 +469,12 @@ DEFAULT_SD_CLI_DIR = Path.home() / ".local" / "share" / "ebookwright" / "sd-cpp"
 DEFAULT_SD_MODELS_DIR = Path.home() / ".local" / "share" / "ebookwright" / "models"
 
 COVER_AI_RESTORE_PROMPT = (
-    "Restore this vintage paperback book cover so it looks newly printed: "
-    "remove scuffs, creases, torn sticker damage, dust specks, and fading, "
-    "deepen the dark borders and colors, while strictly preserving the exact "
-    "original painting, layout, logo, and every single letter of text unchanged."
+    "Subtle, faithful conservation cleanup of this photographed vintage paperback book cover: "
+    "repair physical surface wear such as scuffs, torn sticker damage, creases, and dust specks, "
+    "and gently clean up camera grain. Preserve the authentic muted vintage color palette, "
+    "natural tones, warm lettering, and soft contrast of the original print—do not oversaturate "
+    "colors, do not crush shadows to pure black, and keep the exact original artwork, layout, "
+    "and every single letter of text unchanged."
 )
 
 
@@ -600,15 +602,9 @@ def enhance_cover_ollama_ai(
         return enhance_cover_cv(bgr), False
 
     b64_in = base64.b64encode(buf.tobytes()).decode("utf-8")
-    prompt = (
-        "Restore this photographed vintage paperback book cover so it looks like a crisp, "
-        "newly printed cover: revive faded blacks and colors, remove scuffs, creases, sticker "
-        "damage, and dust specks, while strictly preserving the exact original illustration, "
-        "layout, colors, and every single word and letter of text verbatim."
-    )
     payload = {
         "model": model,
-        "prompt": prompt,
+        "prompt": COVER_AI_RESTORE_PROMPT,
         "images": [b64_in],
         "width": req_w,
         "height": req_h,
