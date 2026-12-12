@@ -260,10 +260,111 @@ def _load_bgr(path: Path) -> "np.ndarray":
     return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
 
 
+def _order_quad_pts(pts: "np.ndarray") -> "np.ndarray":
+    """Order 4 2D points as [top-left, top-right, bottom-right, bottom-left]."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    s = pts.sum(axis=1)
+    d = np.diff(pts, axis=1).ravel()
+    return np.array(
+        [pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]],
+        dtype=np.float32,
+    )
+
+
+def _fit_quad_from_contour_cv(contour: "np.ndarray") -> "np.ndarray":
+    """
+    Fit a true 4-corner perspective quadrilateral (trapezoid) to a book-cover contour
+    by fitting independent robust Huber straight lines to each of the 4 sides (ignoring
+    the outer 12% near rounded corners) and intersecting adjacent lines.
+
+    Unlike `cv2.minAreaRect`, which forces parallel sides and can only correct in-plane
+    rotation, this corrects 3D perspective tilt (keystoning) so all 4 cover corners map
+    flush to the 4 corners of the output image. Falls back safely to `minAreaRect` if
+    sanity checks (convexity, angles, area) fail.
+    """
+    rect = cv2.minAreaRect(contour)
+    box = _order_quad_pts(cv2.boxPoints(rect))  # TL, TR, BR, BL
+
+    pts = contour.reshape(-1, 2).astype(np.float32)
+    dense: List["np.ndarray"] = []
+    n = len(pts)
+    for i in range(n):
+        p0, p1 = pts[i], pts[(i + 1) % n]
+        steps = max(1, int(round(float(np.linalg.norm(p1 - p0)))))
+        for k in range(steps):
+            dense.append(p0 + (p1 - p0) * (k / steps))
+    if len(dense) < 32:
+        return box
+    dense_pts = np.array(dense, dtype=np.float32)
+
+    edges = [(box[0], box[1]), (box[1], box[2]), (box[2], box[3]), (box[3], box[0])]  # T, R, B, L
+    edge_buckets: List[List["np.ndarray"]] = [[] for _ in range(4)]
+
+    for pt in dense_pts:
+        best_e, best_d, best_t = -1, 1e9, 0.0
+        for ei, (a, b) in enumerate(edges):
+            ab = b - a
+            ab_len2 = float(np.dot(ab, ab)) + 1e-6
+            t = float(np.dot(pt - a, ab) / ab_len2)
+            proj = a + np.clip(t, 0.0, 1.0) * ab
+            d = float(np.linalg.norm(pt - proj))
+            if d < best_d:
+                best_d, best_e, best_t = d, ei, t
+        # Exclude outer 12% near rounded/worn paperback corners
+        if 0.12 <= best_t <= 0.88:
+            edge_buckets[best_e].append(pt)
+
+    lines: List[Tuple[float, float, float, float]] = []
+    for ei in range(4):
+        if len(edge_buckets[ei]) < 8:
+            return box
+        arr = np.array(edge_buckets[ei], dtype=np.float32)
+        vx, vy, x0, y0 = cv2.fitLine(arr, cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        lines.append((float(vx), float(vy), float(x0), float(y0)))
+
+    def _intersect(l1, l2):
+        vx1, vy1, x1, y1 = l1
+        vx2, vy2, x2, y2 = l2
+        det = vx1 * (-vy2) - vy1 * (-vx2)
+        if abs(det) < 1e-5:
+            return None
+        t = ((x2 - x1) * (-vy2) - (y2 - y1) * (-vx2)) / det
+        return np.array([x1 + t * vx1, y1 + t * vy1], dtype=np.float32)
+
+    # Intersections: TL = L∩T, TR = T∩R, BR = R∩B, BL = B∩L
+    corners = [
+        _intersect(lines[3], lines[0]),
+        _intersect(lines[0], lines[1]),
+        _intersect(lines[1], lines[2]),
+        _intersect(lines[2], lines[3]),
+    ]
+    if any(c is None for c in corners):
+        return box
+
+    quad = _order_quad_pts(np.array(corners, dtype=np.float32))
+    if not cv2.isContourConvex(quad.reshape(-1, 1, 2)):
+        return box
+
+    q_area = float(cv2.contourArea(quad))
+    c_area = float(cv2.contourArea(contour))
+    if not (0.85 * c_area <= q_area <= 1.15 * c_area):
+        return box
+
+    for i in range(4):
+        v1 = quad[(i - 1) % 4] - quad[i]
+        v2 = quad[(i + 1) % 4] - quad[i]
+        cos_a = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-6))
+        ang = float(np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0))))
+        if not (74.0 <= ang <= 106.0):
+            return box
+
+    return quad
+
+
 def crop_book_rect_cv(bgr: "np.ndarray") -> "np.ndarray":
     """
     Isolate and perspective-rectify a photographed book cover using OpenCV GrabCut
-    and minimum-area bounding rectangle fitting.
+    and robust 4-edge quadrilateral fitting (correcting both rotation and 3D keystone tilt).
     """
     h, w = bgr.shape[:2]
     scale = 500.0 / max(h, w)
@@ -294,15 +395,7 @@ def crop_book_rect_cv(bgr: "np.ndarray") -> "np.ndarray":
     if area_frac < 0.15 or area_frac > 0.96:
         return bgr
 
-    rect = cv2.minAreaRect(c)
-    pts = cv2.boxPoints(rect).astype(np.float32) / scale
-    # Order points: top-left, top-right, bottom-right, bottom-left
-    s = pts.sum(axis=1)
-    d = np.diff(pts, axis=1).ravel()
-    ordered = np.array(
-        [pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]],
-        dtype=np.float32,
-    )
+    ordered = _fit_quad_from_contour_cv(c) / scale
     w_top = np.linalg.norm(ordered[1] - ordered[0])
     w_bot = np.linalg.norm(ordered[2] - ordered[3])
     h_left = np.linalg.norm(ordered[3] - ordered[0])

@@ -544,7 +544,26 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
             with Image.open(res_path) as merged:
                 w, h = merged.size
                 self.assertGreater(h, w)
-                self.assertAlmostEqual(w / h, 0.64, delta=0.10)
+                self.assertAlmostEqual(w / h, 0.62, delta=0.10)
+                # Top-left corner must be dark charcoal cover border, NOT warm brown desk wedge
+                import numpy as np
+                tl_arr = np.asarray(merged.crop((0, 0, 35, 35)).convert("RGB"), dtype=np.float32)
+                self.assertLess(float(tl_arr[:, :, 0].mean() - tl_arr[:, :, 2].mean()), 25.0)
+
+    @unittest.skipUnless(ebookwright.HAS_CV2, "Requires OpenCV + NumPy")
+    def test_fit_quad_from_contour_recovers_tilted_trapezoid_corners(self):
+        import numpy as np
+        import cv2
+
+        # Synthetic perspective-tilted paperback cover (narrower top than bottom)
+        true_quad = np.array([[130, 40], [370, 46], [405, 455], [95, 448]], dtype=np.int32)
+        mask = np.zeros((500, 500), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, true_quad, 255)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        fitted = ebookwright._fit_quad_from_contour_cv(cnts[0])
+        err = np.linalg.norm(fitted - true_quad.astype(np.float32), axis=1)
+        # All 4 trapezoid corners recovered within 2 px (minAreaRect would be off by >20 px!)
+        self.assertLess(float(err.max()), 2.0)
 
 
 @unittest.skipUnless(pics_available() and ollama_available(), "Requires test_data photos and live Ollama server")

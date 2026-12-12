@@ -67,7 +67,7 @@ A common pitfall when using local AI to "clean up" scanned pages is asking a lan
 
 ## How We Test It (With Visual Examples)
 
-eBookwright ships with **28 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **25 fast offline tests** automatically inside Docker so fixes stay fixed.
+eBookwright ships with **29 automated tests** backed by **14 real paperback photos** in [`test_data/`](test_data/). Every pull request runs the **26 fast offline tests** automatically inside Docker so fixes stay fixed.
 
 ### Visual Test Examples
 
@@ -117,7 +117,7 @@ Book Photos ──▶ 1. Prep & Split ──▶ 2. Read Text (OCR) ──▶ 3. 
 - **Sideways orientation detection (`detect_sideways`):** Squashes the inner 70% of a page horizontally into 12 vertical strips vs. vertically into 12 horizontal strips to compare line-band periodicity; rotates 90° CCW when vertical line contrast exceeds horizontal by >15%.
 - **Vertical text-stroke density (`find_spine_x`, `trim_adjacent_page_sliver`):** Measures high-frequency vertical pixel differences (`|px[x, y] - px[x, y-3]| > 25`) across the central band to locate both two-page spine valleys (with 2.2% crop overlap) and single-page adjacent margin slivers (left 10%–34%, right 66%–92%).
 - **Cover triage (`classify_page_kind`, `screen_low_text_for_covers`):** Sends 384px thumbnails of the first 3 and last 3 photos (plus any mid-sequence single pages with <500 OCR characters or cover keywords like `ISBN` / `U.S. $`) to `qwen3-vl:8b` with a 4-class JSON prompt (`front_cover`, `back_cover`, `title_page`, `text_page`), with an offline HSV heuristic fallback.
-- **OpenCV multi-cover fusion (`crop_book_rect_cv`, `fuse_covers_cv`):** Isolates the rectangular book via `GrabCut` + `minAreaRect` + `getPerspectiveTransform`, ranks candidates by `megapixels^1.1 × Laplacian_sharpness^0.5 × portrait_bonus × glare_penalty`, aligns retakes via SIFT (4,000 keypoints, Lowe ratio `0.72`) + RANSAC homography (`>= 30` inliers), normalizes color in CIELAB space, averages tightly agreeing pixels (`<14` LAB L diff) for zero-ghosting denoising, and patches specular glare (`L > 160`) using Gaussian-feathered darkest aligned pixels.
+- **OpenCV multi-cover fusion (`crop_book_rect_cv`, `_fit_quad_from_contour_cv`, `fuse_covers_cv`):** Isolates the book via `GrabCut`, fits independent robust Huber lines to all 4 edges and intersects them to recover the true perspective trapezoid (correcting 3D keystone tilt, not just rotation), warps via `getPerspectiveTransform`, ranks candidates by `megapixels^1.1 × Laplacian_sharpness^0.5 × portrait_bonus × glare_penalty`, aligns retakes via SIFT (4,000 keypoints, Lowe ratio `0.72`) + RANSAC homography (`>= 30` inliers), normalizes color in CIELAB space, averages tightly agreeing pixels (`<14` LAB L diff) for zero-ghosting denoising, and patches specular glare (`L > 160`) using Gaussian-feathered darkest aligned pixels.
 - **Retake deduplication (`deduplicate_pages`):** Compares each page against the previous 4 kept pages with `difflib.SequenceMatcher` (>62% similarity, or >35% with matching printed page number) and retains whichever transcription is longer.
 - **Surgical cleanup (`heuristic_cleanup`, `strip_cross_page_slivers`, `surgical_hyphen_cleanup`):** Uses parsed TOC titles to strip unnumbered all-caps running headers while preserving subtitles beneath `CHAPTER N`; filters neighbor-matching sliver blocks deterministically; resolves hyphens via corpus frequency + `_is_obvious_compound_or_stutter` + batched Structured JSON Schema (`HYPHEN_DECISION_SCHEMA`) calls to `llama3.1` cached in `hyphen_cache_v2_*.json`.
 - **Gap recovery & EPUB packaging (`recover_missing_chapters`, `build_epub`):** On chapter-number gaps, prioritizes TOC page matches and short (<1,650 char) pages, re-OCRs the top 42% (`top_crop_cache_*.json`), filters trailing publisher ads (`>= 2` ad signatures), preserves single-newline dialogue turns, formats typographic quotes/em-dashes with `html.escape(text, quote=False)`, and validates every internal XML/XHTML file with `xml.etree.ElementTree`.
@@ -270,10 +270,10 @@ options:
 
 ### Run Unit Tests Locally
 ```bash
-# Run all 28 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
+# Run all 29 tests (requires running Ollama with glm-ocr, qwen3-vl:8b, llama3.1)
 python3 -m unittest -v test_ebookwright.py
 
-# Run the 25 fast offline unit tests only (~8 seconds, CPU-only)
+# Run the 26 fast offline unit tests only (~8 seconds, CPU-only)
 EBOOKWRIGHT_SKIP_OLLAMA=1 python3 -m unittest -v test_ebookwright.py
 ```
 
@@ -283,7 +283,7 @@ If you prefer not to install OpenCV/NumPy into your host Python environment:
 ```bash
 docker build -t ebookwright:local .
 
-# Run the 25 practical offline unit tests inside the container
+# Run the 26 practical offline unit tests inside the container
 docker run --rm -e EBOOKWRIGHT_SKIP_OLLAMA=1 ebookwright:local \
   python3 -m unittest -v test_ebookwright.py
 
@@ -300,6 +300,6 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 `.github/workflows/ci.yml` automatically runs on pull requests from **`dev` → `main`**:
 1. Builds the Docker image.
 2. Smoke-tests `python3 ebookwright.py --help` inside the container.
-3. Runs the 25 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
+3. Runs the 26 offline unit tests (`EBOOKWRIGHT_SKIP_OLLAMA=1`) inside the container.
 
 </details>
