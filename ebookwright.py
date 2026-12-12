@@ -803,7 +803,7 @@ def build_best_cover(
     if enhance_cover == "restore":
         fused = enhance_cover_cv(fused)
         enhanced_used = "restore"
-    elif enhance_cover == "ai":
+    elif enhance_cover in ("ai", "ai+restore"):
         fused_sd, used_sd = enhance_cover_sdcpp_ai(fused, sd_cli=sd_cli, sd_models_dir=sd_models_dir)
         if used_sd:
             fused = fused_sd
@@ -814,6 +814,10 @@ def build_best_cover(
         else:
             fused = enhance_cover_cv(fused)
             enhanced_used = "restore_fallback"
+        # Optional: layer deterministic OpenCV sharpness/contrast on top of the conservative AI pass
+        if enhance_cover == "ai+restore" and enhanced_used.startswith("ai_"):
+            fused = enhance_cover_cv(fused)
+            enhanced_used += "+restore"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), fused, [cv2.IMWRITE_JPEG_QUALITY, 92])
@@ -2661,13 +2665,14 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--enhance-cover",
-        choices=["none", "restore", "ai"],
+        choices=["none", "restore", "ai", "ai+restore"],
         default="none",
         help=(
             "Optional post-processing to revive faded paperback covers (default: none). "
             "'restore' runs fast deterministic OpenCV color/contrast/sharpness restoration "
             "(zero hallucinations); 'ai' runs local FLUX.2-Klein-4B via stable-diffusion.cpp "
-            "(Vulkan/ROCm/CUDA/Metal) or Ollama MLX (falls back to 'restore' if unavailable)."
+            "(Vulkan/ROCm/CUDA/Metal) or Ollama MLX (falls back to 'restore' if unavailable); "
+            "'ai+restore' runs the conservative AI pass, then layers OpenCV sharpness/contrast on top."
         ),
     )
     p.add_argument(

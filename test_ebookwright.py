@@ -626,6 +626,22 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
             self.assertIn("--diffusion-model", cmd_used)
             self.assertIn("-r", cmd_used)
 
+            # 3b) 'ai+restore' layers OpenCV restore on top of the conservative AI pass
+            combo_out = Path(tmp) / "ai_combo.jpg"
+            with mock.patch("subprocess.run", side_effect=_fake_sd_run), \
+                 mock.patch.object(ebookwright, "enhance_cover_cv", wraps=ebookwright.enhance_cover_cv) as m_cv:
+                _, info_combo = ebookwright.build_best_cover(
+                    cover_paths,
+                    combo_out,
+                    merge_covers=False,
+                    enhance_cover="ai+restore",
+                    sd_cli=fake_cli,
+                    sd_models_dir=fake_mdir,
+                )
+            self.assertEqual(info_combo["enhanced"], "ai_sdcpp+restore")
+            self.assertEqual(m_cv.call_count, 1)
+            self.assertTrue(combo_out.exists())
+
             # 4) 'ai' mode Priority 2: Ollama fallback when sd-cli is absent
             ok_enc, buf = cv2.imencode(".jpg", res_bgr)
             self.assertTrue(ok_enc)

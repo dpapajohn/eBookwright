@@ -45,9 +45,10 @@ Even a slight phone tilt turns a rectangular book into a trapezoid (narrower at 
 #### Optional Cover Restoration (`--enhance-cover`, off by default)
 Old mass-market paperbacks often look faded, grainy, or scuffed even after glare removal. If you want a fresher look, eBookwright offers an opt-in `--enhance-cover` flag (defaulting to `none` so your original cover stays untouched unless you ask for it):
 - **`--enhance-cover restore` *(fast, zero extra downloads)*:** Runs a 100% local OpenCV color/contrast/sharpness restoration (~2s on CPU)—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**.
-- **`--enhance-cover ai` *(100% local generative AI via `stable-diffusion.cpp` + FLUX.2-Klein-4B)*:** Runs the 4-step **FLUX.2-Klein-4B** image-editing model directly on your local GPU via Vulkan/ROCm/CUDA/Metal (~30–40s on an AMD RX 6700 XT) to repair torn sticker scuffs, dust specks, creases, and fading while keeping the original painting and typography intact. Automatically falls back to `restore` if `sd-cli` / weights aren't installed. *(See the collapsible setup guide under **Advanced Reference** below to download `sd-cli` and the open weights.)*
+- **`--enhance-cover ai` *(100% local gentle AI via `stable-diffusion.cpp` + FLUX.2-Klein-4B)*:** Runs a conservative, conservation-focused 4-step **FLUX.2-Klein-4B** pass directly on your local GPU via Vulkan/ROCm/CUDA/Metal (~30s on an AMD RX 6700 XT) to repair torn sticker scuffs, dust specks, and creases while preserving the authentic muted vintage palette and original typography. Automatically falls back to `restore` if `sd-cli` / weights aren't installed.
+- **`--enhance-cover ai+restore` *(best of both worlds)*:** Runs the conservative local AI pass first to repair physical damage authentically, then layers deterministic OpenCV sharpness and contrast restoration on top.
 
-![Three-way 100% local cover restoration comparison: raw default vs. OpenCV restore vs. local FLUX.2-Klein-4B on AMD Vulkan](docs/images/cover_enhance_comparison.jpg)
+![Four-way 100% local cover restoration comparison: none vs. restore vs. ai vs. ai+restore](docs/images/cover_enhance_comparison.jpg)
 
 ---
 
@@ -214,8 +215,11 @@ python3 ebookwright.py ./book_photos --no-merge-covers
 # 5. Revive a faded paperback cover with local OpenCV restoration (off by default)
 python3 ebookwright.py ./book_photos --enhance-cover restore
 
-# 6. 100% local AI cover restoration via FLUX.2-Klein-4B (`stable-diffusion.cpp`, ~30–40s on AMD/NVIDIA Vulkan GPU)
+# 6. 100% local gentle AI cover restoration via FLUX.2-Klein-4B (`stable-diffusion.cpp`)
 python3 ebookwright.py ./book_photos --enhance-cover ai
+
+# 7. Conservative AI damage repair + OpenCV sharpness/contrast layered on top
+python3 ebookwright.py ./book_photos --enhance-cover ai+restore
 ```
 
 ### Books with Accents & Fantasy Languages (Tolkien, Elvish, Multilingual)
@@ -300,10 +304,10 @@ options:
   --cover-detector MODE Cover/back-cover classifier: 'qwen3-vl:8b' (default, auto-fallback) or 'heuristic'.
   --merge-covers, --no-merge-covers
                         Align & fuse multiple front-cover photos via OpenCV+NumPy (default: --merge-covers).
-  --enhance-cover {none,restore,ai}
+  --enhance-cover {none,restore,ai,ai+restore}
                         Optional restoration for faded covers (default: none). 'restore' runs fast OpenCV
-                        color/contrast/sharpness restoration; 'ai' runs local FLUX.2-Klein-4B via
-                        stable-diffusion.cpp (or Ollama MLX fallback, or OpenCV 'restore' if unavailable).
+                        color/contrast/sharpness restoration; 'ai' runs conservative local FLUX.2-Klein-4B via
+                        stable-diffusion.cpp; 'ai+restore' layers OpenCV sharpness/contrast on top of 'ai'.
   --sd-cli PATH         Path to stable-diffusion.cpp `sd-cli` binary (auto-detected in ~/.local/share/ebookwright/sd-cpp or PATH).
   --sd-models-dir PATH  Directory containing FLUX.2-Klein-4B GGUF, VAE, and Qwen3-4B weights (default: ~/.local/share/ebookwright/models).
   --cover-ai-model MODEL
