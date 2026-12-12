@@ -43,11 +43,11 @@ Even a slight phone tilt turns a rectangular book into a trapezoid (narrower at 
 ![Before and after cover perspective correction: rigid rectangle vs. 4-edge trapezoid fit](docs/images/cover_perspective_comparison.jpg)
 
 #### Optional Cover Restoration (`--enhance-cover`, off by default)
-Old mass-market paperbacks often look faded, grainy, or washed out even after glare removal. If you want a fresher look, eBookwright offers an opt-in `--enhance-cover` flag (defaulting to `none` so your original cover stays untouched unless you ask for it):
-- **`--enhance-cover restore` *(recommended)*:** Runs a fast, 100% local OpenCV color/contrast/sharpness restoration—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**.
-- **`--enhance-cover ai` *(experimental)*:** Sends the rectified cover to a local Ollama image-editing model (default `x/flux2-klein:4b`, ~5.7 GB download) to attempt generative scuff/damage repair, falling back cleanly to `restore` if the model isn't installed. *(Because generative models can occasionally alter fine print or vintage artwork, `none` is the default and `restore` is the zero-hallucination choice.)*
+Old mass-market paperbacks often look faded, grainy, or scuffed even after glare removal. If you want a fresher look, eBookwright offers an opt-in `--enhance-cover` flag (defaulting to `none` so your original cover stays untouched unless you ask for it):
+- **`--enhance-cover restore` *(recommended)*:** Runs a fast, 100% local OpenCV color/contrast/sharpness restoration—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**. Works everywhere (Linux, macOS, Windows, and CPU-only Docker).
+- **`--enhance-cover ai` *(experimental)*:** Sends the rectified cover to a local Ollama image-editing model (default `x/flux2-klein:4b`) to attempt generative scuff/damage repair, falling back cleanly to `restore` if the model isn't installed or unsupported on your platform. *(Note: Ollama's `x/flux2-klein` runner currently requires Apple MLX on macOS Apple Silicon; on Linux AMD it falls back to `restore` automatically. If you restore a cover separately with an external AI editor, you can also pass it straight in via `--cover restored_cover.jpg`.)*
 
-![Before and after OpenCV vintage paperback cover restoration](docs/images/cover_enhance_comparison.jpg)
+![Three-way cover restoration comparison: raw default vs. OpenCV restore vs. generative AI restoration](docs/images/cover_enhance_comparison.jpg)
 
 ---
 
