@@ -544,7 +544,192 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
             with Image.open(res_path) as merged:
                 w, h = merged.size
                 self.assertGreater(h, w)
-                self.assertAlmostEqual(w / h, 0.64, delta=0.10)
+                self.assertAlmostEqual(w / h, 0.62, delta=0.10)
+                # Top-left corner must be dark charcoal cover border, NOT warm brown desk wedge
+                import numpy as np
+                tl_arr = np.asarray(merged.crop((0, 0, 35, 35)).convert("RGB"), dtype=np.float32)
+                self.assertLess(float(tl_arr[:, :, 0].mean() - tl_arr[:, :, 2].mean()), 25.0)
+
+    @unittest.skipUnless(ebookwright.HAS_CV2, "Requires OpenCV + NumPy")
+    def test_fit_quad_from_contour_recovers_tilted_trapezoid_corners(self):
+        import numpy as np
+        import cv2
+
+        # Synthetic perspective-tilted paperback cover (narrower top than bottom)
+        true_quad = np.array([[130, 40], [370, 46], [405, 455], [95, 448]], dtype=np.int32)
+        mask = np.zeros((500, 500), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, true_quad, 255)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        fitted = ebookwright._fit_quad_from_contour_cv(cnts[0])
+        err = np.linalg.norm(fitted - true_quad.astype(np.float32), axis=1)
+        # All 4 trapezoid corners recovered within 2 px (minAreaRect would be off by >20 px!)
+        self.assertLess(float(err.max()), 2.0)
+
+    @unittest.skipUnless(ebookwright.HAS_CV2, "Requires OpenCV + NumPy")
+    def test_enhance_cover_restore_and_ai_fallback(self):
+        import base64
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cover_paths = [TEST_DATA_DIR / COVER_PORTRAIT]
+            raw_out = Path(tmp) / "raw.jpg"
+            restored_out = Path(tmp) / "restored.jpg"
+            ai_out = Path(tmp) / "ai.jpg"
+            ai_fb_out = Path(tmp) / "ai_fb.jpg"
+
+            # 1) Default must be OFF (enhance_cover="none")
+            _, info_raw = ebookwright.build_best_cover(cover_paths, raw_out, merge_covers=False)
+            self.assertEqual(info_raw["enhanced"], "none")
+
+            # 2) Deterministic OpenCV 'restore' preserves dimensions & boosts contrast/vibrancy
+            _, info_res = ebookwright.build_best_cover(
+                cover_paths, restored_out, merge_covers=False, enhance_cover="restore"
+            )
+            self.assertEqual(info_res["enhanced"], "restore")
+            raw_bgr = cv2.imread(str(raw_out))
+            res_bgr = cv2.imread(str(restored_out))
+            self.assertEqual(raw_bgr.shape, res_bgr.shape)
+            raw_l = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+            res_l = cv2.cvtColor(res_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+            self.assertGreater(float(res_l.std()), float(raw_l.std()))
+
+            # 3) 'ai' mode Priority 1: local stable-diffusion.cpp (sd-cli) FLUX.2-Klein-4B
+            fake_sd_dir = Path(tmp) / "sd_bin"
+            fake_mdir = Path(tmp) / "sd_models"
+            fake_sd_dir.mkdir()
+            fake_mdir.mkdir()
+            fake_cli = fake_sd_dir / "sd-cli"
+            fake_cli.write_text("#!/bin/sh\n")
+            (fake_mdir / "flux-2-klein-4b-Q8_0.gguf").write_bytes(b"stub")
+            (fake_mdir / "flux2-vae.safetensors").write_bytes(b"stub")
+            (fake_mdir / "Qwen3-4B-Q4_K_M.gguf").write_bytes(b"stub")
+
+            def _fake_sd_run(cmd, **kwargs):
+                out_idx = cmd.index("-o") + 1
+                cv2.imwrite(cmd[out_idx], res_bgr)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            sd_ai_out = Path(tmp) / "ai_sdcpp.jpg"
+            with mock.patch("subprocess.run", side_effect=_fake_sd_run) as m_run:
+                _, info_sd = ebookwright.build_best_cover(
+                    cover_paths,
+                    sd_ai_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    sd_cli=fake_cli,
+                    sd_models_dir=fake_mdir,
+                )
+            self.assertEqual(info_sd["enhanced"], "ai_sdcpp")
+            self.assertTrue(sd_ai_out.exists())
+            cmd_used = m_run.call_args.args[0]
+            self.assertIn("--diffusion-model", cmd_used)
+            self.assertIn("-r", cmd_used)
+
+            # 3b) 'ai+restore' layers OpenCV restore on top of the conservative AI pass
+            combo_out = Path(tmp) / "ai_combo.jpg"
+            with mock.patch("subprocess.run", side_effect=_fake_sd_run), \
+                 mock.patch.object(ebookwright, "enhance_cover_cv", wraps=ebookwright.enhance_cover_cv) as m_cv:
+                _, info_combo = ebookwright.build_best_cover(
+                    cover_paths,
+                    combo_out,
+                    merge_covers=False,
+                    enhance_cover="ai+restore",
+                    sd_cli=fake_cli,
+                    sd_models_dir=fake_mdir,
+                )
+            self.assertEqual(info_combo["enhanced"], "ai_sdcpp+restore")
+            self.assertEqual(m_cv.call_count, 1)
+            self.assertTrue(combo_out.exists())
+
+            # 4) 'ai' mode Priority 2: Ollama fallback when sd-cli is absent
+            ok_enc, buf = cv2.imencode(".jpg", res_bgr)
+            self.assertTrue(ok_enc)
+            fake_resp_bytes = json.dumps({"image": base64.b64encode(buf.tobytes()).decode("utf-8")}).encode("utf-8")
+
+            class _FakeResp:
+                def __enter__(self_inner):
+                    return self_inner
+                def __exit__(self_inner, *a):
+                    return False
+                def read(self_inner):
+                    return fake_resp_bytes
+
+            with mock.patch.object(ebookwright, "_find_sdcpp_setup", return_value=None), \
+                 mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                _, info_ai = ebookwright.build_best_cover(
+                    cover_paths,
+                    ai_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    ollama_url="http://localhost:11434",
+                )
+            self.assertEqual(info_ai["enhanced"], "ai_ollama")
+            self.assertTrue(ai_out.exists())
+
+            # 5) 'ai' mode Priority 3: falls back safely to OpenCV 'restore' if both fail
+            with mock.patch.object(ebookwright, "_find_sdcpp_setup", return_value=None), \
+                 mock.patch("urllib.request.urlopen", side_effect=OSError("model not pulled")):
+                _, info_fb = ebookwright.build_best_cover(
+                    cover_paths,
+                    ai_fb_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    ollama_url="http://localhost:11434",
+                )
+            self.assertEqual(info_fb["enhanced"], "restore_fallback")
+            self.assertTrue(ai_fb_out.exists())
+
+    def test_resolve_profile_defaults_cpu_gpu_and_fallbacks(self):
+        # 1) CPU profile selects lightweight 16 GB RAM defaults (llama3.2 + heuristic)
+        prof, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+            requested_profile="cpu", cleanup_model=None, cover_detector=None, ollama_url=None
+        )
+        self.assertEqual(prof, "cpu")
+        self.assertEqual(clean_m, "llama3.2")
+        self.assertEqual(cov_m, "heuristic")
+
+        # 2) GPU profile with all models present selects llama3.1 + qwen3-vl:8b
+        with mock.patch.object(ebookwright, "_list_ollama_models", return_value={"glm-ocr", "llama3.1", "qwen3-vl:8b"}):
+            prof, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+                requested_profile="gpu", cleanup_model=None, cover_detector=None, ollama_url="http://localhost:11434"
+            )
+        self.assertEqual(prof, "gpu")
+        self.assertEqual(clean_m, "llama3.1")
+        self.assertEqual(cov_m, "qwen3-vl:8b")
+
+        # 3) GPU profile gracefully falls back to llama3.2 + heuristic if heavier models aren't pulled
+        with mock.patch.object(ebookwright, "_list_ollama_models", return_value={"glm-ocr", "llama3.2"}):
+            _, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+                requested_profile="gpu", cleanup_model=None, cover_detector=None, ollama_url="http://localhost:11434"
+            )
+        self.assertEqual(clean_m, "llama3.2")
+        self.assertEqual(cov_m, "heuristic")
+
+        # 4) Explicit user overrides always win
+        _, _, clean_m, cov_m = ebookwright.resolve_profile_defaults(
+            requested_profile="cpu", cleanup_model="llama3.1", cover_detector="qwen3-vl:8b", ollama_url=None
+        )
+        self.assertEqual(clean_m, "llama3.1")
+        self.assertEqual(cov_m, "qwen3-vl:8b")
+
+        # 5) _find_sdcpp_setup prefers Q4_0 on CPU profile and Q8_0 on GPU profile
+        with tempfile.TemporaryDirectory() as tmp:
+            sd_dir = Path(tmp) / "sd"
+            m_dir = Path(tmp) / "m"
+            sd_dir.mkdir()
+            m_dir.mkdir()
+            cli = sd_dir / "sd-cli"
+            cli.write_text("#!/bin/sh\n")
+            (m_dir / "flux-2-klein-4b-Q8_0.gguf").write_bytes(b"q8")
+            (m_dir / "flux-2-klein-4b-Q4_0.gguf").write_bytes(b"q4")
+            (m_dir / "flux2-vae.safetensors").write_bytes(b"vae")
+            (m_dir / "Qwen3-4B-Q4_K_M.gguf").write_bytes(b"llm")
+
+            res_gpu = ebookwright._find_sdcpp_setup(sd_cli=cli, sd_models_dir=m_dir, prefer_q4=False)
+            res_cpu = ebookwright._find_sdcpp_setup(sd_cli=cli, sd_models_dir=m_dir, prefer_q4=True)
+            self.assertEqual(res_gpu[1].name, "flux-2-klein-4b-Q8_0.gguf")
+            self.assertEqual(res_cpu[1].name, "flux-2-klein-4b-Q4_0.gguf")
 
 
 @unittest.skipUnless(pics_available() and ollama_available(), "Requires test_data photos and live Ollama server")

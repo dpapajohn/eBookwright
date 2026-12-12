@@ -25,7 +25,10 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -260,10 +263,111 @@ def _load_bgr(path: Path) -> "np.ndarray":
     return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
 
 
+def _order_quad_pts(pts: "np.ndarray") -> "np.ndarray":
+    """Order 4 2D points as [top-left, top-right, bottom-right, bottom-left]."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    s = pts.sum(axis=1)
+    d = np.diff(pts, axis=1).ravel()
+    return np.array(
+        [pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]],
+        dtype=np.float32,
+    )
+
+
+def _fit_quad_from_contour_cv(contour: "np.ndarray") -> "np.ndarray":
+    """
+    Fit a true 4-corner perspective quadrilateral (trapezoid) to a book-cover contour
+    by fitting independent robust Huber straight lines to each of the 4 sides (ignoring
+    the outer 12% near rounded corners) and intersecting adjacent lines.
+
+    Unlike `cv2.minAreaRect`, which forces parallel sides and can only correct in-plane
+    rotation, this corrects 3D perspective tilt (keystoning) so all 4 cover corners map
+    flush to the 4 corners of the output image. Falls back safely to `minAreaRect` if
+    sanity checks (convexity, angles, area) fail.
+    """
+    rect = cv2.minAreaRect(contour)
+    box = _order_quad_pts(cv2.boxPoints(rect))  # TL, TR, BR, BL
+
+    pts = contour.reshape(-1, 2).astype(np.float32)
+    dense: List["np.ndarray"] = []
+    n = len(pts)
+    for i in range(n):
+        p0, p1 = pts[i], pts[(i + 1) % n]
+        steps = max(1, int(round(float(np.linalg.norm(p1 - p0)))))
+        for k in range(steps):
+            dense.append(p0 + (p1 - p0) * (k / steps))
+    if len(dense) < 32:
+        return box
+    dense_pts = np.array(dense, dtype=np.float32)
+
+    edges = [(box[0], box[1]), (box[1], box[2]), (box[2], box[3]), (box[3], box[0])]  # T, R, B, L
+    edge_buckets: List[List["np.ndarray"]] = [[] for _ in range(4)]
+
+    for pt in dense_pts:
+        best_e, best_d, best_t = -1, 1e9, 0.0
+        for ei, (a, b) in enumerate(edges):
+            ab = b - a
+            ab_len2 = float(np.dot(ab, ab)) + 1e-6
+            t = float(np.dot(pt - a, ab) / ab_len2)
+            proj = a + np.clip(t, 0.0, 1.0) * ab
+            d = float(np.linalg.norm(pt - proj))
+            if d < best_d:
+                best_d, best_e, best_t = d, ei, t
+        # Exclude outer 12% near rounded/worn paperback corners
+        if 0.12 <= best_t <= 0.88:
+            edge_buckets[best_e].append(pt)
+
+    lines: List[Tuple[float, float, float, float]] = []
+    for ei in range(4):
+        if len(edge_buckets[ei]) < 8:
+            return box
+        arr = np.array(edge_buckets[ei], dtype=np.float32)
+        vx, vy, x0, y0 = cv2.fitLine(arr, cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        lines.append((float(vx), float(vy), float(x0), float(y0)))
+
+    def _intersect(l1, l2):
+        vx1, vy1, x1, y1 = l1
+        vx2, vy2, x2, y2 = l2
+        det = vx1 * (-vy2) - vy1 * (-vx2)
+        if abs(det) < 1e-5:
+            return None
+        t = ((x2 - x1) * (-vy2) - (y2 - y1) * (-vx2)) / det
+        return np.array([x1 + t * vx1, y1 + t * vy1], dtype=np.float32)
+
+    # Intersections: TL = L∩T, TR = T∩R, BR = R∩B, BL = B∩L
+    corners = [
+        _intersect(lines[3], lines[0]),
+        _intersect(lines[0], lines[1]),
+        _intersect(lines[1], lines[2]),
+        _intersect(lines[2], lines[3]),
+    ]
+    if any(c is None for c in corners):
+        return box
+
+    quad = _order_quad_pts(np.array(corners, dtype=np.float32))
+    if not cv2.isContourConvex(quad.reshape(-1, 1, 2)):
+        return box
+
+    q_area = float(cv2.contourArea(quad))
+    c_area = float(cv2.contourArea(contour))
+    if not (0.85 * c_area <= q_area <= 1.15 * c_area):
+        return box
+
+    for i in range(4):
+        v1 = quad[(i - 1) % 4] - quad[i]
+        v2 = quad[(i + 1) % 4] - quad[i]
+        cos_a = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-6))
+        ang = float(np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0))))
+        if not (74.0 <= ang <= 106.0):
+            return box
+
+    return quad
+
+
 def crop_book_rect_cv(bgr: "np.ndarray") -> "np.ndarray":
     """
     Isolate and perspective-rectify a photographed book cover using OpenCV GrabCut
-    and minimum-area bounding rectangle fitting.
+    and robust 4-edge quadrilateral fitting (correcting both rotation and 3D keystone tilt).
     """
     h, w = bgr.shape[:2]
     scale = 500.0 / max(h, w)
@@ -294,15 +398,7 @@ def crop_book_rect_cv(bgr: "np.ndarray") -> "np.ndarray":
     if area_frac < 0.15 or area_frac > 0.96:
         return bgr
 
-    rect = cv2.minAreaRect(c)
-    pts = cv2.boxPoints(rect).astype(np.float32) / scale
-    # Order points: top-left, top-right, bottom-right, bottom-left
-    s = pts.sum(axis=1)
-    d = np.diff(pts, axis=1).ravel()
-    ordered = np.array(
-        [pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]],
-        dtype=np.float32,
-    )
+    ordered = _fit_quad_from_contour_cv(c) / scale
     w_top = np.linalg.norm(ordered[1] - ordered[0])
     w_bot = np.linalg.norm(ordered[2] - ordered[3])
     h_left = np.linalg.norm(ordered[3] - ordered[0])
@@ -332,10 +428,358 @@ def score_cover_cv(bgr: "np.ndarray") -> float:
     return (area_mp ** 1.1) * (max(1.0, sharp) ** 0.5) * portrait_bonus * max(0.25, 1.0 - glare_frac * 4.0)
 
 
+def enhance_cover_cv(bgr: "np.ndarray") -> "np.ndarray":
+    """
+    Deterministic local vintage-paperback cover restoration (OpenCV + NumPy).
+    Revives faded contrast, blacks, ink vibrancy, and typography sharpness while
+    removing paper/sensor grain—without ever altering original lettering or artwork.
+    """
+    clean = cv2.fastNlMeansDenoisingColored(
+        bgr, None, h=4, hColor=4, templateWindowSize=7, searchWindowSize=21
+    )
+
+    lab = cv2.cvtColor(clean, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_ch, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    # Gently recover faded black point & white point without crushing shadows
+    p_lo, p_hi = np.percentile(l_ch, [1.5, 99.2])
+    if p_hi - p_lo > 40.0:
+        l_stretched = np.clip((l_ch - p_lo) / (p_hi - p_lo) * 242.0 + 6.0, 0.0, 255.0)
+        l_ch = 0.65 * l_stretched + 0.35 * l_ch
+
+    # Subtle local micro-contrast via CLAHE on luminance
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    l_clahe = clahe.apply(l_ch.astype(np.uint8)).astype(np.float32)
+    l_ch = np.clip(0.55 * l_clahe + 0.45 * l_ch, 0.0, 255.0)
+
+    # Natural ink vibrance boost in CIELAB chroma channels
+    a_ch = np.clip((a_ch - 128.0) * 1.18 + 128.0, 0.0, 255.0)
+    b_ch = np.clip((b_ch - 128.0) * 1.15 + 128.0, 0.0, 255.0)
+
+    restored = cv2.cvtColor(
+        np.stack([l_ch, a_ch, b_ch], axis=-1).astype(np.uint8), cv2.COLOR_LAB2BGR
+    )
+
+    # Crisp unsharp mask for cover lettering and fine illustration lines
+    blur = cv2.GaussianBlur(restored, (0, 0), sigmaX=1.4)
+    return cv2.addWeighted(restored, 1.38, blur, -0.38, 0)
+
+
+DEFAULT_SD_CLI_DIR = Path.home() / ".local" / "share" / "ebookwright" / "sd-cpp"
+DEFAULT_SD_MODELS_DIR = Path.home() / ".local" / "share" / "ebookwright" / "models"
+
+COVER_AI_RESTORE_PROMPT = (
+    "Subtle, faithful conservation cleanup of this photographed vintage paperback book cover: "
+    "repair physical surface wear such as scuffs, torn sticker damage, creases, dust specks, "
+    "and flatten any vertical spine-hinge crease or curved spine edge along the left border so "
+    "the cover lies completely flat, while gently cleaning up camera grain. Preserve the authentic "
+    "muted vintage color palette, natural tones, warm lettering, and soft contrast of the original "
+    "print—do not oversaturate colors, do not crush shadows to pure black, and keep the exact "
+    "original artwork, layout, and every single letter of text unchanged."
+)
+
+
+def detect_hardware_profile() -> Tuple[str, str]:
+    """
+    Auto-detect whether this machine has a capable GPU (>=6 GB VRAM or Apple Silicon)
+    or should use the lightweight 16 GB RAM CPU-only profile.
+    Returns (profile, reason) where profile is 'gpu' or 'cpu'.
+    """
+    import platform
+
+    # 1) Apple Silicon unified memory
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        return "gpu", "Apple Silicon GPU"
+
+    # 2) NVIDIA GPU via nvidia-smi (>= 6 GB VRAM)
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                line = out.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in line.split(",")]
+                vram_mb = int(float(parts[1])) if len(parts) >= 2 else 0
+                if vram_mb >= 5800:
+                    return "gpu", f"{parts[0]} ({vram_mb // 1024} GB VRAM)"
+        except Exception:
+            pass
+
+    # 3) Linux AMD / discrete GPU via sysfs VRAM (>= 6 GB) or vulkaninfo discrete GPU
+    for vram_file in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
+        try:
+            vram_gb = int(vram_file.read_text().strip()) / (1024 ** 3)
+            if vram_gb >= 5.5:
+                return "gpu", f"Discrete GPU ({vram_gb:.0f} GB VRAM)"
+        except Exception:
+            pass
+
+    if shutil.which("vulkaninfo"):
+        try:
+            out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in out.stdout:
+                m = re.search(r"deviceName\s*=\s*(.+)", out.stdout)
+                name = m.group(1).strip() if m else "Discrete Vulkan GPU"
+                return "gpu", name
+        except Exception:
+            pass
+
+    # 4) Fallback: CPU-only profile (report system RAM if readable)
+    ram_gb = 0.0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gb = int(line.split()[1]) / (1024 * 1024)
+                break
+    except Exception:
+        pass
+    ram_note = f" ({ram_gb:.0f} GB RAM)" if ram_gb > 0 else ""
+    return "cpu", f"CPU-only{ram_note}"
+
+
+def _list_ollama_models(ollama_url: Optional[str]) -> Set[str]:
+    """Return set of installed Ollama model names (both full and base without :latest)."""
+    if not ollama_url:
+        return set()
+    try:
+        url = ollama_url.rstrip("/") + "/api/tags"
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        names: Set[str] = set()
+        for m in data.get("models", []):
+            n = str(m.get("name", "")).strip()
+            if n:
+                names.add(n)
+                if n.endswith(":latest"):
+                    names.add(n[:-7])
+        return names
+    except Exception:
+        return set()
+
+
+def resolve_profile_defaults(
+    requested_profile: str,
+    cleanup_model: Optional[str],
+    cover_detector: Optional[str],
+    ollama_url: Optional[str] = None,
+) -> Tuple[str, str, str, str]:
+    """
+    Resolve hardware profile ('gpu' vs 'cpu') and apply appropriate default models
+    with automatic fallback if a heavier GPU model is not installed.
+    Returns (active_profile, profile_reason, resolved_cleanup_model, resolved_cover_detector).
+    """
+    if requested_profile == "auto":
+        active_profile, reason = detect_hardware_profile()
+    else:
+        active_profile = requested_profile
+        reason = f"explicit --profile {requested_profile}"
+
+    installed = _list_ollama_models(ollama_url)
+
+    if cleanup_model:
+        resolved_cleanup = cleanup_model
+    elif active_profile == "cpu":
+        resolved_cleanup = "llama3.2"
+    else:
+        # On GPU prefer llama3.1, but fall back gracefully to llama3.2 if only llama3.2 is pulled
+        if installed and "llama3.1" not in installed and "llama3.2" in installed:
+            resolved_cleanup = "llama3.2"
+        else:
+            resolved_cleanup = "llama3.1"
+
+    if cover_detector:
+        resolved_cover = cover_detector
+    elif active_profile == "cpu":
+        resolved_cover = "heuristic"
+    else:
+        if installed and "qwen3-vl:8b" not in installed:
+            resolved_cover = "heuristic"
+        else:
+            resolved_cover = "qwen3-vl:8b"
+
+    return active_profile, reason, resolved_cleanup, resolved_cover
+
+
+def _find_sdcpp_setup(
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
+) -> Optional[Tuple[Path, Path, Path, Path]]:
+    """
+    Locate local `sd-cli` (stable-diffusion.cpp) and FLUX.2-Klein-4B weights
+    (diffusion model, VAE, Qwen3-4B text encoder). Returns
+    (sd_cli_path, diffusion_model_path, vae_path, llm_path) or None if incomplete.
+    """
+    cli_path: Optional[Path] = None
+    if sd_cli and Path(sd_cli).is_file():
+        cli_path = Path(sd_cli)
+    else:
+        for cand in [DEFAULT_SD_CLI_DIR / "sd-cli", Path(shutil.which("sd-cli") or "")]:
+            if cand.name and cand.is_file():
+                cli_path = cand
+                break
+    if not cli_path:
+        return None
+
+    mdir = Path(sd_models_dir) if sd_models_dir else DEFAULT_SD_MODELS_DIR
+    if not mdir.is_dir():
+        return None
+
+    def _pick(patterns: List[str]) -> Optional[Path]:
+        for pat in patterns:
+            matches = sorted(mdir.glob(pat))
+            if matches:
+                return matches[0]
+        return None
+
+    diff_pats = (
+        ["flux-2-klein-4b-Q4_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"]
+        if prefer_q4
+        else ["flux-2-klein-4b-Q8_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"]
+    )
+    diff_m = _pick(diff_pats)
+    vae_m = _pick(["flux2-vae.safetensors", "flux2_ae.safetensors", "*flux2*vae*.safetensors"])
+    llm_m = _pick(["Qwen3-4B-Q4_K_M.gguf", "Qwen3-4B*.gguf", "qwen_3_4b*.safetensors"])
+    if not (diff_m and vae_m and llm_m):
+        return None
+    return cli_path, diff_m, vae_m, llm_m
+
+
+def enhance_cover_sdcpp_ai(
+    bgr: "np.ndarray",
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
+) -> Tuple["np.ndarray", bool]:
+    """
+    100% local generative AI cover restoration via `stable-diffusion.cpp` (`sd-cli`)
+    running FLUX.2-Klein-4B (4-step reference image editing via Vulkan/ROCm/CUDA/Metal/CPU).
+    Runs natively on Linux AMD GPUs as well as NVIDIA/Apple/CPU without MLX.
+    Returns (restored_bgr, used_ai_bool).
+    """
+    setup = _find_sdcpp_setup(sd_cli=sd_cli, sd_models_dir=sd_models_dir, prefer_q4=prefer_q4)
+    if not setup:
+        return bgr, False
+    cli_path, diff_m, vae_m, llm_m = setup
+
+    h, w = bgr.shape[:2]
+    scale = min(1.0, 1024.0 / max(h, w))
+    req_w = max(256, int(round(w * scale / 16.0)) * 16)
+    req_h = max(256, int(round(h * scale / 16.0)) * 16)
+
+    with tempfile.TemporaryDirectory(prefix="ebookwright_sd_") as tmp:
+        in_jpg = Path(tmp) / "in_cover.jpg"
+        out_png = Path(tmp) / "out_cover.png"
+        cv2.imwrite(str(in_jpg), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+        cmd = [
+            str(cli_path),
+            "--diffusion-model", str(diff_m),
+            "--vae", str(vae_m),
+            "--llm", str(llm_m),
+            "-r", str(in_jpg),
+            "-p", COVER_AI_RESTORE_PROMPT,
+            "-W", str(req_w),
+            "-H", str(req_h),
+            "--cfg-scale", "1.0",
+            "--sampling-method", "euler",
+            "--steps", "4",
+            "--seed", "42",
+            "--offload-to-cpu",
+            "-o", str(out_png),
+        ]
+        env = os.environ.copy()
+        ld_prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{cli_path.parent}:{ld_prev}" if ld_prev else str(cli_path.parent)
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=360)
+            if res.returncode != 0 or not out_png.exists():
+                return bgr, False
+            decoded = cv2.imread(str(out_png), cv2.IMREAD_COLOR)
+            if decoded is None or decoded.shape[0] < 200 or decoded.shape[1] < 200:
+                return bgr, False
+            in_ar = w / max(1, h)
+            out_ar = decoded.shape[1] / max(1, decoded.shape[0])
+            if abs(in_ar - out_ar) / max(in_ar, 1e-4) > 0.20:
+                return bgr, False
+            if decoded.shape[:2] != (h, w):
+                decoded = cv2.resize(decoded, (w, h), interpolation=cv2.INTER_LANCZOS4)
+            return decoded, True
+        except Exception:
+            return bgr, False
+
+
+def enhance_cover_ollama_ai(
+    bgr: "np.ndarray",
+    ollama_url: str,
+    model: str = "x/flux2-klein:4b",
+) -> Tuple["np.ndarray", bool]:
+    """
+    Experimental local generative AI cover restoration via an Ollama image-editing model
+    (e.g., x/flux2-klein:4b). Falls back safely to deterministic `enhance_cover_cv` if the
+    model is not installed, returns no image, or fails aspect-ratio sanity checks.
+    Returns (restored_bgr, used_ai_bool).
+    """
+    h, w = bgr.shape[:2]
+    # Keep dimensions divisible by 16 and capped around 1024px for local VRAM safety
+    scale = min(1.0, 1024.0 / max(h, w))
+    req_w = max(256, int(round(w * scale / 16.0)) * 16)
+    req_h = max(256, int(round(h * scale / 16.0)) * 16)
+    resized = cv2.resize(bgr, (req_w, req_h), interpolation=cv2.INTER_AREA)
+    ok_enc, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 94])
+    if not ok_enc:
+        return enhance_cover_cv(bgr), False
+
+    b64_in = base64.b64encode(buf.tobytes()).decode("utf-8")
+    payload = {
+        "model": model,
+        "prompt": COVER_AI_RESTORE_PROMPT,
+        "images": [b64_in],
+        "width": req_w,
+        "height": req_h,
+        "stream": False,
+    }
+    url = ollama_url.rstrip("/") + "/api/generate"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        b64_out = data.get("image") or (data.get("images")[0] if data.get("images") else None)
+        if not b64_out or not isinstance(b64_out, str):
+            return enhance_cover_cv(bgr), False
+        raw_bytes = base64.b64decode(b64_out)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if decoded is None or decoded.shape[0] < 200 or decoded.shape[1] < 200:
+            return enhance_cover_cv(bgr), False
+        # Verify aspect ratio wasn't distorted wildly
+        in_ar = w / max(1, h)
+        out_ar = decoded.shape[1] / max(1, decoded.shape[0])
+        if abs(in_ar - out_ar) / max(in_ar, 1e-4) > 0.20:
+            return enhance_cover_cv(bgr), False
+        if decoded.shape[:2] != (h, w):
+            decoded = cv2.resize(decoded, (w, h), interpolation=cv2.INTER_LANCZOS4)
+        return decoded, True
+    except Exception:
+        return enhance_cover_cv(bgr), False
+
+
 def build_best_cover(
     cover_paths: List[Path],
     out_path: Path,
     merge_covers: bool = True,
+    enhance_cover: str = "none",
+    ollama_url: Optional[str] = None,
+    cover_ai_model: str = "x/flux2-klein:4b",
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
+    prefer_q4: bool = False,
 ) -> Tuple[Optional[Path], Dict]:
     """
     Generate the cleanest cover JPEG from one or more photographed front covers.
@@ -487,12 +931,35 @@ def build_best_cover(
         fused = ref
         method = "opencv_single"
 
+    enhanced_used = "none"
+    if enhance_cover == "restore":
+        fused = enhance_cover_cv(fused)
+        enhanced_used = "restore"
+    elif enhance_cover in ("ai", "ai+restore"):
+        fused_sd, used_sd = enhance_cover_sdcpp_ai(
+            fused, sd_cli=sd_cli, sd_models_dir=sd_models_dir, prefer_q4=prefer_q4
+        )
+        if used_sd:
+            fused = fused_sd
+            enhanced_used = "ai_sdcpp"
+        elif ollama_url:
+            fused, used_ollama = enhance_cover_ollama_ai(fused, ollama_url, model=cover_ai_model)
+            enhanced_used = "ai_ollama" if used_ollama else "restore_fallback"
+        else:
+            fused = enhance_cover_cv(fused)
+            enhanced_used = "restore_fallback"
+        # Optional: layer deterministic OpenCV sharpness/contrast on top of the conservative AI pass
+        if enhance_cover == "ai+restore" and enhanced_used.startswith("ai_"):
+            fused = enhance_cover_cv(fused)
+            enhanced_used += "+restore"
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), fused, [cv2.IMWRITE_JPEG_QUALITY, 92])
     return out_path, {
         "count": len(cover_paths),
         "merged": len(aligned_list),
         "method": method,
+        "enhanced": enhanced_used,
         "ref": cover_paths[ref_idx].name,
         "sources": aligned_sources,
         "size": (int(fused.shape[1]), int(fused.shape[0])),
@@ -2299,9 +2766,18 @@ def parse_args() -> argparse.Namespace:
         help="Run a post-OCR cleanup pass with llama3.1 (default: --cleanup). Use --no-cleanup to skip.",
     )
     p.add_argument(
+        "--profile",
+        choices=["auto", "gpu", "cpu"],
+        default="auto",
+        help=(
+            "Hardware compute profile (default: auto). 'gpu' uses llama3.1 + qwen3-vl:8b + Q8_0 FLUX.2; "
+            "'cpu' uses lighter 16 GB RAM CPU-safe defaults (llama3.2 + heuristic cover detection + Q4_0 FLUX.2)."
+        ),
+    )
+    p.add_argument(
         "--cleanup-model",
-        default="llama3.1",
-        help="Ollama text model for cleanup and metadata inference (default: llama3.1).",
+        default=None,
+        help="Ollama text model for cleanup and metadata inference (default: llama3.1 on gpu, llama3.2 on cpu).",
     )
     p.add_argument(
         "--split-spreads",
@@ -2321,14 +2797,43 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-cover", action="store_true", help="Do not embed a cover image.")
     p.add_argument(
         "--cover-detector",
-        default="qwen3-vl:8b",
-        help="Cover/back-cover classifier: 'qwen3-vl:8b' (default, auto-fallback) or 'heuristic'.",
+        default=None,
+        help="Cover/back-cover classifier: 'qwen3-vl:8b' (default on gpu, auto-fallback) or 'heuristic' (default on cpu).",
     )
     p.add_argument(
         "--merge-covers",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Align & fuse multiple front-cover photos via OpenCV+NumPy to reduce glare/noise (default: --merge-covers).",
+    )
+    p.add_argument(
+        "--enhance-cover",
+        choices=["none", "restore", "ai", "ai+restore"],
+        default="none",
+        help=(
+            "Optional post-processing to revive faded paperback covers (default: none). "
+            "'restore' runs fast deterministic OpenCV color/contrast/sharpness restoration "
+            "(zero hallucinations); 'ai' runs local FLUX.2-Klein-4B via stable-diffusion.cpp "
+            "(Vulkan/ROCm/CUDA/Metal) or Ollama MLX (falls back to 'restore' if unavailable); "
+            "'ai+restore' runs the conservative AI pass, then layers OpenCV sharpness/contrast on top."
+        ),
+    )
+    p.add_argument(
+        "--sd-cli",
+        type=Path,
+        default=None,
+        help="Path to stable-diffusion.cpp `sd-cli` binary for --enhance-cover ai (auto-detected if omitted).",
+    )
+    p.add_argument(
+        "--sd-models-dir",
+        type=Path,
+        default=None,
+        help="Directory with FLUX.2-Klein-4B GGUF/VAE/Qwen3-4B weights (default: ~/.local/share/ebookwright/models).",
+    )
+    p.add_argument(
+        "--cover-ai-model",
+        default="x/flux2-klein:4b",
+        help="Fallback Ollama image-editing model if sd-cli is not installed (default: x/flux2-klein:4b).",
     )
     p.add_argument("-o", "--output", type=Path, default=None, help="Output .epub path.")
     p.add_argument("--work-dir", type=Path, default=None, help="Cache directory for prepared images & OCR JSON.")
@@ -2353,6 +2858,20 @@ def main() -> None:
     input_dir = args.input_dir.resolve()
     if not input_dir.is_dir():
         sys.exit(f"Error: {input_dir} is not a directory.")
+
+    active_profile, profile_reason, resolved_cleanup, resolved_cover = resolve_profile_defaults(
+        requested_profile=args.profile,
+        cleanup_model=args.cleanup_model,
+        cover_detector=args.cover_detector,
+        ollama_url=args.ollama_url,
+    )
+    args.cleanup_model = resolved_cleanup
+    args.cover_detector = resolved_cover
+    print(
+        f"Hardware profile: {active_profile.upper()} ({profile_reason}) -> "
+        f"ocr={args.ocr_model}, cleanup={args.cleanup_model}, cover_detector={args.cover_detector}",
+        flush=True,
+    )
 
     work_dir = (args.work_dir or (input_dir / ".ebookwright_cache")).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2433,10 +2952,23 @@ def main() -> None:
             front_cover_paths,
             work_dir / "cover.jpg",
             merge_covers=args.merge_covers,
+            enhance_cover=args.enhance_cover,
+            ollama_url=args.ollama_url,
+            cover_ai_model=args.cover_ai_model,
+            sd_cli=args.sd_cli,
+            sd_models_dir=args.sd_models_dir,
+            prefer_q4=(active_profile == "cpu"),
         )
+        enh_note = f", enhance={cinfo['enhanced']}" if cinfo.get("enhanced", "none") != "none" else ""
+        if cinfo.get("enhanced") == "restore_fallback":
+            print(
+                "  Note: Local AI cover model (stable-diffusion.cpp FLUX.2-Klein-4B / Ollama) "
+                "unavailable; used deterministic OpenCV 'restore' fallback.",
+                flush=True,
+            )
         print(
             f"  Cover built via {cinfo['method']}: merged {cinfo['merged']}/{cinfo['count']} photo(s) "
-            f"(ref={cinfo['ref']}, size={cinfo.get('size')})",
+            f"(ref={cinfo['ref']}, size={cinfo.get('size')}{enh_note})",
             flush=True,
         )
 
