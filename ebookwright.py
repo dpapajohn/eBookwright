@@ -25,7 +25,10 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -462,6 +465,119 @@ def enhance_cover_cv(bgr: "np.ndarray") -> "np.ndarray":
     return cv2.addWeighted(restored, 1.38, blur, -0.38, 0)
 
 
+DEFAULT_SD_CLI_DIR = Path.home() / ".local" / "share" / "ebookwright" / "sd-cpp"
+DEFAULT_SD_MODELS_DIR = Path.home() / ".local" / "share" / "ebookwright" / "models"
+
+COVER_AI_RESTORE_PROMPT = (
+    "Restore this vintage paperback book cover so it looks newly printed: "
+    "remove scuffs, creases, torn sticker damage, dust specks, and fading, "
+    "deepen the dark borders and colors, while strictly preserving the exact "
+    "original painting, layout, logo, and every single letter of text unchanged."
+)
+
+
+def _find_sdcpp_setup(
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
+) -> Optional[Tuple[Path, Path, Path, Path]]:
+    """
+    Locate local `sd-cli` (stable-diffusion.cpp) and FLUX.2-Klein-4B weights
+    (diffusion model, VAE, Qwen3-4B text encoder). Returns
+    (sd_cli_path, diffusion_model_path, vae_path, llm_path) or None if incomplete.
+    """
+    cli_path: Optional[Path] = None
+    if sd_cli and Path(sd_cli).is_file():
+        cli_path = Path(sd_cli)
+    else:
+        for cand in [DEFAULT_SD_CLI_DIR / "sd-cli", Path(shutil.which("sd-cli") or "")]:
+            if cand.name and cand.is_file():
+                cli_path = cand
+                break
+    if not cli_path:
+        return None
+
+    mdir = Path(sd_models_dir) if sd_models_dir else DEFAULT_SD_MODELS_DIR
+    if not mdir.is_dir():
+        return None
+
+    def _pick(patterns: List[str]) -> Optional[Path]:
+        for pat in patterns:
+            matches = sorted(mdir.glob(pat))
+            if matches:
+                return matches[0]
+        return None
+
+    diff_m = _pick(["flux-2-klein-4b-Q8_0.gguf", "flux-2-klein-4b*.gguf", "flux-2-klein-4b*.safetensors"])
+    vae_m = _pick(["flux2-vae.safetensors", "flux2_ae.safetensors", "*flux2*vae*.safetensors"])
+    llm_m = _pick(["Qwen3-4B-Q4_K_M.gguf", "Qwen3-4B*.gguf", "qwen_3_4b*.safetensors"])
+    if not (diff_m and vae_m and llm_m):
+        return None
+    return cli_path, diff_m, vae_m, llm_m
+
+
+def enhance_cover_sdcpp_ai(
+    bgr: "np.ndarray",
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
+) -> Tuple["np.ndarray", bool]:
+    """
+    100% local generative AI cover restoration via `stable-diffusion.cpp` (`sd-cli`)
+    running FLUX.2-Klein-4B (4-step reference image editing via Vulkan/ROCm/CUDA/Metal).
+    Runs natively on Linux AMD GPUs as well as NVIDIA/Apple/CPU without MLX.
+    Returns (restored_bgr, used_ai_bool).
+    """
+    setup = _find_sdcpp_setup(sd_cli=sd_cli, sd_models_dir=sd_models_dir)
+    if not setup:
+        return bgr, False
+    cli_path, diff_m, vae_m, llm_m = setup
+
+    h, w = bgr.shape[:2]
+    scale = min(1.0, 1024.0 / max(h, w))
+    req_w = max(256, int(round(w * scale / 16.0)) * 16)
+    req_h = max(256, int(round(h * scale / 16.0)) * 16)
+
+    with tempfile.TemporaryDirectory(prefix="ebookwright_sd_") as tmp:
+        in_jpg = Path(tmp) / "in_cover.jpg"
+        out_png = Path(tmp) / "out_cover.png"
+        cv2.imwrite(str(in_jpg), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+        cmd = [
+            str(cli_path),
+            "--diffusion-model", str(diff_m),
+            "--vae", str(vae_m),
+            "--llm", str(llm_m),
+            "-r", str(in_jpg),
+            "-p", COVER_AI_RESTORE_PROMPT,
+            "-W", str(req_w),
+            "-H", str(req_h),
+            "--cfg-scale", "1.0",
+            "--sampling-method", "euler",
+            "--steps", "4",
+            "--seed", "42",
+            "--offload-to-cpu",
+            "-o", str(out_png),
+        ]
+        env = os.environ.copy()
+        ld_prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{cli_path.parent}:{ld_prev}" if ld_prev else str(cli_path.parent)
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=360)
+            if res.returncode != 0 or not out_png.exists():
+                return bgr, False
+            decoded = cv2.imread(str(out_png), cv2.IMREAD_COLOR)
+            if decoded is None or decoded.shape[0] < 200 or decoded.shape[1] < 200:
+                return bgr, False
+            in_ar = w / max(1, h)
+            out_ar = decoded.shape[1] / max(1, decoded.shape[0])
+            if abs(in_ar - out_ar) / max(in_ar, 1e-4) > 0.20:
+                return bgr, False
+            if decoded.shape[:2] != (h, w):
+                decoded = cv2.resize(decoded, (w, h), interpolation=cv2.INTER_LANCZOS4)
+            return decoded, True
+        except Exception:
+            return bgr, False
+
+
 def enhance_cover_ollama_ai(
     bgr: "np.ndarray",
     ollama_url: str,
@@ -534,6 +650,8 @@ def build_best_cover(
     enhance_cover: str = "none",
     ollama_url: Optional[str] = None,
     cover_ai_model: str = "x/flux2-klein:4b",
+    sd_cli: Optional[Path] = None,
+    sd_models_dir: Optional[Path] = None,
 ) -> Tuple[Optional[Path], Dict]:
     """
     Generate the cleanest cover JPEG from one or more photographed front covers.
@@ -690,9 +808,13 @@ def build_best_cover(
         fused = enhance_cover_cv(fused)
         enhanced_used = "restore"
     elif enhance_cover == "ai":
-        if ollama_url:
-            fused, used_ai = enhance_cover_ollama_ai(fused, ollama_url, model=cover_ai_model)
-            enhanced_used = "ai" if used_ai else "restore_fallback"
+        fused_sd, used_sd = enhance_cover_sdcpp_ai(fused, sd_cli=sd_cli, sd_models_dir=sd_models_dir)
+        if used_sd:
+            fused = fused_sd
+            enhanced_used = "ai_sdcpp"
+        elif ollama_url:
+            fused, used_ollama = enhance_cover_ollama_ai(fused, ollama_url, model=cover_ai_model)
+            enhanced_used = "ai_ollama" if used_ollama else "restore_fallback"
         else:
             fused = enhance_cover_cv(fused)
             enhanced_used = "restore_fallback"
@@ -2548,14 +2670,26 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional post-processing to revive faded paperback covers (default: none). "
             "'restore' runs fast deterministic OpenCV color/contrast/sharpness restoration "
-            "(zero hallucinations); 'ai' calls an experimental local Ollama image-edit model "
-            "(falls back to 'restore' if unavailable)."
+            "(zero hallucinations); 'ai' runs local FLUX.2-Klein-4B via stable-diffusion.cpp "
+            "(Vulkan/ROCm/CUDA/Metal) or Ollama MLX (falls back to 'restore' if unavailable)."
         ),
+    )
+    p.add_argument(
+        "--sd-cli",
+        type=Path,
+        default=None,
+        help="Path to stable-diffusion.cpp `sd-cli` binary for --enhance-cover ai (auto-detected if omitted).",
+    )
+    p.add_argument(
+        "--sd-models-dir",
+        type=Path,
+        default=None,
+        help="Directory with FLUX.2-Klein-4B GGUF/VAE/Qwen3-4B weights (default: ~/.local/share/ebookwright/models).",
     )
     p.add_argument(
         "--cover-ai-model",
         default="x/flux2-klein:4b",
-        help="Local Ollama image-editing model used with --enhance-cover ai (default: x/flux2-klein:4b).",
+        help="Fallback Ollama image-editing model if sd-cli is not installed (default: x/flux2-klein:4b).",
     )
     p.add_argument("-o", "--output", type=Path, default=None, help="Output .epub path.")
     p.add_argument("--work-dir", type=Path, default=None, help="Cache directory for prepared images & OCR JSON.")
@@ -2663,12 +2797,14 @@ def main() -> None:
             enhance_cover=args.enhance_cover,
             ollama_url=args.ollama_url,
             cover_ai_model=args.cover_ai_model,
+            sd_cli=args.sd_cli,
+            sd_models_dir=args.sd_models_dir,
         )
         enh_note = f", enhance={cinfo['enhanced']}" if cinfo.get("enhanced", "none") != "none" else ""
         if cinfo.get("enhanced") == "restore_fallback":
             print(
-                f"  Note: Ollama AI cover model '{args.cover_ai_model}' unavailable or returned no image; "
-                "used deterministic OpenCV 'restore' fallback.",
+                "  Note: Local AI cover model (stable-diffusion.cpp FLUX.2-Klein-4B / Ollama) "
+                "unavailable; used deterministic OpenCV 'restore' fallback.",
                 flush=True,
             )
         print(

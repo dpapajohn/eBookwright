@@ -594,7 +594,39 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
             res_l = cv2.cvtColor(res_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
             self.assertGreater(float(res_l.std()), float(raw_l.std()))
 
-            # 3) 'ai' mode parses Ollama /api/generate base64 image response cleanly
+            # 3) 'ai' mode Priority 1: local stable-diffusion.cpp (sd-cli) FLUX.2-Klein-4B
+            fake_sd_dir = Path(tmp) / "sd_bin"
+            fake_mdir = Path(tmp) / "sd_models"
+            fake_sd_dir.mkdir()
+            fake_mdir.mkdir()
+            fake_cli = fake_sd_dir / "sd-cli"
+            fake_cli.write_text("#!/bin/sh\n")
+            (fake_mdir / "flux-2-klein-4b-Q8_0.gguf").write_bytes(b"stub")
+            (fake_mdir / "flux2-vae.safetensors").write_bytes(b"stub")
+            (fake_mdir / "Qwen3-4B-Q4_K_M.gguf").write_bytes(b"stub")
+
+            def _fake_sd_run(cmd, **kwargs):
+                out_idx = cmd.index("-o") + 1
+                cv2.imwrite(cmd[out_idx], res_bgr)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            sd_ai_out = Path(tmp) / "ai_sdcpp.jpg"
+            with mock.patch("subprocess.run", side_effect=_fake_sd_run) as m_run:
+                _, info_sd = ebookwright.build_best_cover(
+                    cover_paths,
+                    sd_ai_out,
+                    merge_covers=False,
+                    enhance_cover="ai",
+                    sd_cli=fake_cli,
+                    sd_models_dir=fake_mdir,
+                )
+            self.assertEqual(info_sd["enhanced"], "ai_sdcpp")
+            self.assertTrue(sd_ai_out.exists())
+            cmd_used = m_run.call_args.args[0]
+            self.assertIn("--diffusion-model", cmd_used)
+            self.assertIn("-r", cmd_used)
+
+            # 4) 'ai' mode Priority 2: Ollama fallback when sd-cli is absent
             ok_enc, buf = cv2.imencode(".jpg", res_bgr)
             self.assertTrue(ok_enc)
             fake_resp_bytes = json.dumps({"image": base64.b64encode(buf.tobytes()).decode("utf-8")}).encode("utf-8")
@@ -607,7 +639,8 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
                 def read(self_inner):
                     return fake_resp_bytes
 
-            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            with mock.patch.object(ebookwright, "_find_sdcpp_setup", return_value=None), \
+                 mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
                 _, info_ai = ebookwright.build_best_cover(
                     cover_paths,
                     ai_out,
@@ -615,11 +648,12 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
                     enhance_cover="ai",
                     ollama_url="http://localhost:11434",
                 )
-            self.assertEqual(info_ai["enhanced"], "ai")
+            self.assertEqual(info_ai["enhanced"], "ai_ollama")
             self.assertTrue(ai_out.exists())
 
-            # 4) 'ai' mode falls back safely to OpenCV 'restore' if Ollama errors out
-            with mock.patch("urllib.request.urlopen", side_effect=OSError("model not pulled")):
+            # 5) 'ai' mode Priority 3: falls back safely to OpenCV 'restore' if both fail
+            with mock.patch.object(ebookwright, "_find_sdcpp_setup", return_value=None), \
+                 mock.patch("urllib.request.urlopen", side_effect=OSError("model not pulled")):
                 _, info_fb = ebookwright.build_best_cover(
                     cover_paths,
                     ai_fb_out,

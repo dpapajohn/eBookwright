@@ -44,10 +44,10 @@ Even a slight phone tilt turns a rectangular book into a trapezoid (narrower at 
 
 #### Optional Cover Restoration (`--enhance-cover`, off by default)
 Old mass-market paperbacks often look faded, grainy, or scuffed even after glare removal. If you want a fresher look, eBookwright offers an opt-in `--enhance-cover` flag (defaulting to `none` so your original cover stays untouched unless you ask for it):
-- **`--enhance-cover restore` *(recommended)*:** Runs a fast, 100% local OpenCV color/contrast/sharpness restoration—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**. Works everywhere (Linux, macOS, Windows, and CPU-only Docker).
-- **`--enhance-cover ai` *(experimental)*:** Sends the rectified cover to a local Ollama image-editing model (default `x/flux2-klein:4b`) to attempt generative scuff/damage repair, falling back cleanly to `restore` if the model isn't installed or unsupported on your platform. *(Note: Ollama's `x/flux2-klein` runner currently requires Apple MLX on macOS Apple Silicon; on Linux AMD it falls back to `restore` automatically. If you restore a cover separately with an external AI editor, you can also pass it straight in via `--cover restored_cover.jpg`.)*
+- **`--enhance-cover restore` *(fast, zero extra downloads)*:** Runs a 100% local OpenCV color/contrast/sharpness restoration (~2s on CPU)—deepening faded blacks, reviving muted inks, smoothing paper grain, and sharpening text **without ever altering a single letter or brushstroke**.
+- **`--enhance-cover ai` *(100% local generative AI via `stable-diffusion.cpp` + FLUX.2-Klein-4B)*:** Runs the 4-step **FLUX.2-Klein-4B** image-editing model directly on your local GPU via Vulkan/ROCm/CUDA/Metal (~30–40s on an AMD RX 6700 XT) to repair torn sticker scuffs, dust specks, creases, and fading while keeping the original painting and typography intact. Automatically falls back to `restore` if `sd-cli` / weights aren't installed. *(See the collapsible setup guide under **Advanced Reference** below to download `sd-cli` and the open weights.)*
 
-![Three-way cover restoration comparison: raw default vs. OpenCV restore vs. generative AI restoration](docs/images/cover_enhance_comparison.jpg)
+![Three-way 100% local cover restoration comparison: raw default vs. OpenCV restore vs. local FLUX.2-Klein-4B on AMD Vulkan](docs/images/cover_enhance_comparison.jpg)
 
 ---
 
@@ -214,7 +214,7 @@ python3 ebookwright.py ./book_photos --no-merge-covers
 # 5. Revive a faded paperback cover with local OpenCV restoration (off by default)
 python3 ebookwright.py ./book_photos --enhance-cover restore
 
-# 6. Experimental local AI cover restoration via Ollama (requires `ollama pull x/flux2-klein:4b`)
+# 6. 100% local AI cover restoration via FLUX.2-Klein-4B (`stable-diffusion.cpp`, ~30–40s on AMD/NVIDIA Vulkan GPU)
 python3 ebookwright.py ./book_photos --enhance-cover ai
 ```
 
@@ -231,7 +231,35 @@ python3 ebookwright.py ./book_photos --diacritics --max-image-size 2400
 
 ---
 
-## Advanced Reference (CLI, Hardware, Tests & Docker)
+## Advanced Reference (CLI, Local AI Cover Setup, Hardware, Tests & Docker)
+
+<details>
+<summary><strong>Setting up 100% local AI cover restoration (`--enhance-cover ai` via stable-diffusion.cpp + FLUX.2-Klein-4B)</strong></summary>
+
+`--enhance-cover ai` runs **FLUX.2-Klein-4B** locally on Linux (AMD Vulkan/ROCm, NVIDIA CUDA), Windows, or macOS via [`stable-diffusion.cpp`](https://github.com/leejet/stable-diffusion.cpp) (~6.7 GB total, ungated open weights, ~30–40s per cover on a 12 GB GPU):
+
+```bash
+# 1. Download the prebuilt Linux Vulkan binary (or grab the Windows/macOS zip from GitHub Releases)
+mkdir -p ~/.local/share/ebookwright/sd-cpp ~/.local/share/ebookwright/models
+curl -fL -o /tmp/sd-vulkan.zip \
+  "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1226-8dfbec8/sd-master-8dfbec8-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip"
+unzip -o /tmp/sd-vulkan.zip -d ~/.local/share/ebookwright/sd-cpp
+chmod +x ~/.local/share/ebookwright/sd-cpp/sd-cli
+
+# 2. Download the three open FLUX.2-Klein-4B model files (~6.7 GB total)
+MDIR="$HOME/.local/share/ebookwright/models"
+curl -fL -o "$MDIR/flux2-vae.safetensors" \
+  "https://huggingface.co/Comfy-Org/flux2-klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors"
+curl -fL -o "$MDIR/Qwen3-4B-Q4_K_M.gguf" \
+  "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+curl -fL -o "$MDIR/flux-2-klein-4b-Q8_0.gguf" \
+  "https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf"
+
+# 3. Run eBookwright with --enhance-cover ai (auto-detects sd-cli & models!)
+python3 ebookwright.py ./book_photos --enhance-cover ai
+```
+
+</details>
 
 <details>
 <summary><strong>Choosing between OCR models (glm-ocr vs. qwen3-vl:8b) & Hardware notes</strong></summary>
@@ -274,10 +302,12 @@ options:
                         Align & fuse multiple front-cover photos via OpenCV+NumPy (default: --merge-covers).
   --enhance-cover {none,restore,ai}
                         Optional restoration for faded covers (default: none). 'restore' runs fast OpenCV
-                        color/contrast/sharpness restoration; 'ai' calls a local Ollama image-edit model
-                        (falls back to 'restore' if unavailable).
+                        color/contrast/sharpness restoration; 'ai' runs local FLUX.2-Klein-4B via
+                        stable-diffusion.cpp (or Ollama MLX fallback, or OpenCV 'restore' if unavailable).
+  --sd-cli PATH         Path to stable-diffusion.cpp `sd-cli` binary (auto-detected in ~/.local/share/ebookwright/sd-cpp or PATH).
+  --sd-models-dir PATH  Directory containing FLUX.2-Klein-4B GGUF, VAE, and Qwen3-4B weights (default: ~/.local/share/ebookwright/models).
   --cover-ai-model MODEL
-                        Local Ollama image-editing model for --enhance-cover ai (default: x/flux2-klein:4b).
+                        Fallback Ollama image-editing model if sd-cli isn't installed (default: x/flux2-klein:4b).
   -o, --output PATH     Output .epub file path.
   --work-dir PATH       Cache directory for prepared images & OCR JSON (default: <input_dir>/.ebookwright_cache).
   --max-image-size INT  Max pixel dimension before OCR (default: 1800; try 2400 for diacritics/tiny print).
