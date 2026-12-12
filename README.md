@@ -36,7 +36,11 @@ Handheld cover shots usually capture your desk or countertop, might be taken at 
 
 ![Three handheld cover photos fused via OpenCV GrabCut and SIFT/RANSAC](docs/images/multi_cover_fusion.jpg)
 
-**How eBookwright fixes it:** Snap as many cover photos as you like—even one at the beginning and an extra retake at the end of your session. eBookwright automatically finds the front cover photos, crops away the desk background, straightens the perspective, lines all the cover shots up on top of each other, and blends them together to reduce grain and patch out shiny glare spots.
+**How eBookwright fixes it:** Snap as many cover photos as you like—even one at the beginning and an extra retake at the end of your session. eBookwright automatically finds the front cover photos, crops away the desk background, fits all four edges independently to straighten 3D camera tilt, lines all the cover shots up on top of each other, and blends them together to reduce grain and patch out shiny glare spots.
+
+Even a slight phone tilt turns a rectangular book into a trapezoid (narrower at the top than the bottom). A standard rigid rectangle crop leaves a wedge of desk peeking into the top-left corner—whereas fitting all four edges independently pulls every corner of the book flush to the edges of the image:
+
+![Before and after cover perspective correction: rigid rectangle vs. 4-edge trapezoid fit](docs/images/cover_perspective_comparison.jpg)
 
 ---
 
