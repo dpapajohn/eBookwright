@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  docker-unit-tests:
+    name: Docker Build & Practical Unit Tests (dev -> main)
+    if: github.head_ref == 'dev'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build eBookwright Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ebookwright:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test CLI entrypoint
+        run: docker run --rm ebookwright:ci python3 ebookwright.py --help
+
+      - name: Run practical unit tests in container
+        run: >
+          docker run --rm
+          -e EBOOKWRIGHT_SKIP_OLLAMA=1
+          ebookwright:ci
+          python3 -m unittest -v test_ebookwright.py

@@ -12,12 +12,14 @@ Run only fast unit tests (skip live Ollama integration test):
 """
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -245,6 +247,190 @@ class TestTextAndFormattingEdgeCases(unittest.TestCase):
         self.assertTrue(bool(ebookwright.ILLUS_RE.search("012_runes_illus")))
         self.assertFalse(bool(ebookwright.ILLUS_RE.search("PXL_20261206_233847856")))
 
+    def test_strip_ungrounded_llm_chatter_removes_ch1_ch2_leaks(self):
+        # Exact Chapter 1 (0014_S) preamble + postscript chatter observed from llama3.1
+        raw = (
+            '"It\'s been a long time since college. You had a commercial empire once, didn\'t you?"\n\n'
+            '"Yes, we dealt with the Trinocs. Largely through robots, as I recall."'
+        )
+        leaky = (
+            "Here is the cleaned page text:\n\n"
+            + raw
+            + "\n\nNote: I corrected some minor errors in word rejoining and punctuation to maintain the original text's integrity."
+        )
+        scrubbed = ebookwright.strip_ungrounded_llm_chatter(raw, leaky, book_title="Ringworld")
+        self.assertNotIn("Here is the cleaned page text", scrubbed)
+        self.assertNotIn("Note: I corrected", scrubbed)
+        self.assertIn("commercial empire once", scrubbed)
+        self.assertIn("Largely through robots", scrubbed)
+
+    def test_validate_cleaned_page_rejects_collapsed_dialogue_paragraphs(self):
+        # Regression on Chapter 2 page 20 (0026_L) where llama3.1 flattened 6 dialogue paragraphs into 1
+        raw = (
+            '"It became apparent to us that the kzinti were evolving at a furious rate."\n\n'
+            '"Evolving?"\n\n'
+            "Nessus snarled a word in the Hero's Tongue. Louis jumped.\n\n"
+            '"Yes," said Speaker-To-Animals, "I thought that was what you said."\n\n'
+            '"Evolution depends on the survival of the fittest."\n\n'
+            '"But there would be no point! We could not win a war!"'
+        )
+        collapsed = "Here is the cleaned page text:\n\n" + " ".join(p.strip() for p in raw.split("\n\n"))
+        validated = ebookwright.validate_cleaned_page(raw, collapsed, book_title="Ringworld")
+        self.assertNotIn("Here is the cleaned page text", validated)
+        # Should fall back to heuristic_cleanup preserving all 6 paragraphs
+        self.assertEqual(len([p for p in validated.split("\n\n") if p.strip()]), 6)
+
+    def test_cleanup_with_llama_uses_structured_json_and_discards_notes(self):
+        raw = (
+            "Safely in his office, Louis barred the door and turned on the bug-\nproof set.\n\n"
+            '"Okay. Who needs refreshment?"'
+        )
+        fake_resp = json.dumps(
+            {
+                "notes": "Here is the cleaned page text: I rejoined bug-proof to bugproof.",
+                "cleaned_text": (
+                    "Safely in his office, Louis barred the door and turned on the bugproof set.\n\n"
+                    '"Okay. Who needs refreshment?"'
+                ),
+            }
+        )
+        with mock.patch.object(ebookwright, "ollama_chat", return_value=fake_resp) as m_chat:
+            cleaned = ebookwright.cleanup_with_llama("http://localhost:11434", "llama3.1", raw, "Ringworld", False)
+            self.assertEqual(m_chat.call_args.kwargs.get("response_format"), ebookwright.CLEANUP_JSON_SCHEMA)
+            self.assertIn("system_prompt", m_chat.call_args.kwargs)
+        self.assertNotIn("Here is the cleaned page text", cleaned)
+        self.assertIn("bugproof set.", cleaned)
+
+    def test_format_epub_filename(self):
+        self.assertEqual(ebookwright.format_epub_filename("RINGWORLD", "Larry Niven"), "Ringworld-Niven,Larry.epub")
+        self.assertEqual(ebookwright.format_epub_filename("The Hobbit", "J. R. R. Tolkien"), "The_Hobbit-Tolkien,J.R.R.epub")
+        self.assertEqual(ebookwright.format_epub_filename("Republic", "Plato"), "Republic-Plato.epub")
+        self.assertEqual(ebookwright.format_epub_filename("Notes", "Unknown Author"), "Notes-Unknown.epub")
+
+    def test_validate_cleaned_page_rejects_dropped_periods_and_quotes(self):
+        # Exact Ch 1 Page 3 (0011_S) regression where llama3.1 stripped 26 of 29 periods
+        raw = (
+            "time and custom, blending into one big rationality of City, worldwide, like a dull gray paste. "
+            "Did anyone today speak Deutsche, English, Français, Espanol? Everyone spoke Interworld. "
+            "Style in body paints changed all at once, all over the world, in one monstrous surge. "
+            "He emerged in a sunlit room. The transfer booth must have blown its zap. "
+            "In Sevilla there should have been no sunlight. Louis Wu turned to dial again, then turned back and stared."
+        )
+        no_periods = raw.replace(".", "")
+        validated = ebookwright.validate_cleaned_page(raw, no_periods, book_title="Ringworld")
+        self.assertGreaterEqual(validated.count("."), 6)
+
+    def test_heuristic_cleanup_strips_unnumbered_toc_chapter_headers(self):
+        raw = (
+            "AND HIS MOTLEY CREW\n\n"
+            '"For us there has been much profitable cooperation with men."\n\n'
+            "CHAPTER 2\n\n"
+            "And His Motley Crew\n\n"
+            "Louis Wu knew people."
+        )
+        cleaned = ebookwright.heuristic_cleanup(raw, book_title="Ringworld", chapter_titles={"And His Motley Crew"})
+        self.assertNotIn("AND HIS MOTLEY CREW", cleaned)
+        # Real chapter subtitle directly under CHAPTER 2 must be preserved
+        self.assertIn("CHAPTER 2\n\nAnd His Motley Crew", cleaned)
+
+    def test_strip_cross_page_slivers_removes_neighbor_fragments(self):
+        pages = [
+            {
+                "page_id": "0010_S",
+                "side": "single",
+                "clean_text": (
+                    "But the blending of the cities was real. Louis had watched it happen.\n\n"
+                    "But it found a tr and dialed He eme\n\n"
+                    "Facing thing neith legs, and it two flat he most of its soft; hooves for Louis gu"
+                ),
+            },
+            {
+                "page_id": "0011_S",
+                "side": "single",
+                "clean_text": (
+                    "Louis Wu found a transfer booth, inserted his credit card in the slot and dialed for Sevilla. "
+                    "He emerged in a sunlit room. Facing him from the middle of the room was something neither human "
+                    "nor humanoid. It stood on three legs, and it regarded Louis Wu from two flat heads. Over most "
+                    "of its startling frame, the skin was white and glove-soft; small, clawed hooves formed a triangle. "
+                    "Louis guessed that the thing was an alien animal."
+                ),
+            },
+        ]
+        cleaned = ebookwright.strip_cross_page_slivers(pages)
+        self.assertIn("blending of the cities was real", cleaned[0]["clean_text"])
+        self.assertNotIn("Facing thing neith", cleaned[0]["clean_text"])
+        self.assertNotIn("found a tr and dialed", cleaned[0]["clean_text"])
+
+    def test_surgical_hyphen_cleanup_corpus_and_conservative_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = [
+                {
+                    "page_id": "001",
+                    "side": "single",
+                    "clean_text": (
+                        "His office is bug-proof. Later he turned on the bugproof set again. "
+                        "Twenty-four hours passed. Another twenty-four hours went by. "
+                        "He was cold-blooded and stammered Ye-es softly. "
+                        "A Gum-midgy orchid-thing chattered angrily."
+                    ),
+                }
+            ]
+            fake_llm = json.dumps(
+                {
+                    "decisions": [
+                        {"token": "Gum-midgy", "action": "join"},
+                        {"token": "orchid-thing", "action": "keep"},
+                    ]
+                }
+            )
+            with mock.patch.object(ebookwright, "ollama_chat", return_value=fake_llm) as m_chat:
+                out_pages, stats = ebookwright.surgical_hyphen_cleanup(
+                    pages=pages,
+                    ollama_url="http://localhost:11434",
+                    cleanup_model="llama3.1",
+                    work_dir=Path(tmp),
+                    diacritics=False,
+                    use_llm=True,
+                )
+                # Corpus/compound rules handled bug-proof, twenty-four, cold-blooded, Ye-es
+                # Only Gum-midgy and orchid-thing should have been queried to llama3.1
+                prompt_sent = m_chat.call_args.kwargs["prompt"]
+                self.assertNotIn('token="bug-proof"', prompt_sent)
+                self.assertNotIn('token="twenty-four"', prompt_sent)
+                self.assertNotIn('token="Twenty-four"', prompt_sent)
+                self.assertNotIn('token="cold-blooded"', prompt_sent)
+                self.assertNotIn('token="Ye-es"', prompt_sent)
+                self.assertIn('token="Gum-midgy"', prompt_sent)
+                self.assertIn('token="orchid-thing"', prompt_sent)
+
+            txt = out_pages[0]["clean_text"]
+            self.assertIn("is bugproof.", txt)          # corpus auto-join
+            self.assertIn("twenty-four hours", txt)     # corpus auto-keep
+            self.assertIn("cold-blooded", txt)          # deterministic compound auto-keep
+            self.assertIn("Ye-es", txt)                 # deterministic stutter auto-keep
+            self.assertIn("Gummidgy", txt)              # LLM join
+            self.assertIn("orchid-thing", txt)          # LLM conservative keep
+            self.assertEqual(stats["corpus_joined"], 1)
+            self.assertEqual(stats["llm_joined"], 1)
+            self.assertEqual(stats["llm_kept"], 1)
+
+    def test_split_into_chapters_preserves_single_newline_dialogue(self):
+        pages = [
+            {
+                "side": "single",
+                "clean_text": (
+                    "CHAPTER 2\n\nAnd His Motley Crew\n\n"
+                    "“It became apparent to us that the kzinti were evolving at a furious rate.”\n"
+                    "“Evolving?”\n"
+                    "Nessus snarled a word in the Hero’s Tongue. Louis jumped.\n"
+                    "“Yes,” said Speaker-To-Animals, “I thought that was what you said.”"
+                ),
+            }
+        ]
+        _, chapters = ebookwright.split_into_chapters(pages)
+        self.assertEqual(len(chapters), 1)
+        self.assertGreaterEqual(len(chapters[0]["blocks"]), 4)
+
 
 @unittest.skipUnless(pics_available(), f"Test fixture photos not found in {TEST_DATA_DIR}")
 class TestRealFixtureImagePreprocessing(unittest.TestCase):
@@ -274,6 +460,27 @@ class TestRealFixtureImagePreprocessing(unittest.TestCase):
 
         # Upright single page (Ch 2 p15) -> False
         self.assertFalse(ebookwright.detect_sideways(self._open(CH02_P15)))
+
+    def test_trim_adjacent_page_sliver_crops_peeking_pages_keeps_clean_pages(self):
+        # CH01_P02 (rotated upright) has a right sliver of Page 3 -> should trim right side
+        p2_im = self._open(CH01_P02).rotate(90, expand=True)
+        trimmed_p2, note_p2 = ebookwright.trim_adjacent_page_sliver(p2_im)
+        self.assertIsNotNone(note_p2)
+        self.assertIn("R@", note_p2)
+        self.assertLess(trimmed_p2.width, p2_im.width * 0.92)
+
+        # CH02_P15 (upright) has a left sliver of Page 14 -> should trim left side
+        p15_im = self._open(CH02_P15)
+        trimmed_p15, note_p15 = ebookwright.trim_adjacent_page_sliver(p15_im)
+        self.assertIsNotNone(note_p15)
+        self.assertIn("L@", note_p15)
+        self.assertLess(trimmed_p15.width, p15_im.width * 0.90)
+
+        # Clean single pages (CH01_P01 rotated upright, Title Page) -> untouched
+        p1_im = self._open(CH01_P01).rotate(90, expand=True)
+        trimmed_p1, note_p1 = ebookwright.trim_adjacent_page_sliver(p1_im)
+        self.assertIsNone(note_p1)
+        self.assertEqual(trimmed_p1.width, p1_im.width)
 
     def test_prepare_images_on_nine_photo_slice(self):
         with tempfile.TemporaryDirectory() as tmp:
