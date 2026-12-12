@@ -22,11 +22,11 @@ When you shoot one page at a time, a strip of the neighboring page across the sp
 
 ### 2. Off-Center Two-Page Spreads & Thumbs in the Frame
 
-Holding an open paperback flat with one hand shifts the book spine far away from the middle of the photo (often to 57%–63%). Simply slicing photos down the exact 50% midpoint cuts straight through printed words, and uneven desk lighting confuses simple brightness checks.
+Holding an open paperback flat with one hand almost always puts your **thumb or fingers in the margin of the photo**—shifting the book spine far away from the middle of the frame (often to 57%–63%) and adding bright skin tones and shadows that fool traditional brightness-based page splitters. Meanwhile, simply slicing photos down the exact 50% midpoint cuts straight through printed words.
 
 ![Off-center two-page spread split via vertical text-stroke density](docs/images/offcenter_spine_split.jpg)
 
-**How eBookwright fixes it:** Instead of looking at brightness, eBookwright tracks where crisp printed letter strokes appear across the image. Smooth shadows, desk surfaces, and thumbs produce almost no fine letter strokes, leaving a sharp valley right down the real book crease (`60%` above). Each half is then sliced with a small ~2% safety overlap so slight book curve never clips letters near the spine.
+**How eBookwright fixes it:** Instead of looking at brightness or paper edges, eBookwright measures where crisp printed letter strokes appear across the photo (shown in the blue graph above). Because your thumb on the margin, smooth desk surfaces, and uneven lamp shadows contain almost no fine letter strokes, eBookwright completely ignores your hand and locks onto the sharp valley right down the real book crease (`60%` above). Each half is then sliced with a small ~2% safety overlap so curved inner margins never clip letters, and the OCR ignores the thumb sitting in the blank margin.
 
 ---
 
